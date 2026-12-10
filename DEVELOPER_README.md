@@ -23,3 +23,72 @@ GEMINI_API_KEY="your_google_ai_studio_api_key_here"
 2. Ensure your `.env` file is populated with the correct keys.
 3. Run `npm install` to install dependencies.
 4. Run `npm run dev` to start the local development server.
+
+## Recording corrections and final results
+
+The server is a record tracker, not a Dominion rules checker. New tools use the
+existing database columns; no schema migration is required. Restart Claude Desktop
+after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
+
+- `remove_game_event(game_id, player_identifier, turn_number, action_type,
+  card_identifier, quantity)` removes exactly one matching event. Inspect the turn
+  first. Zero or multiple matches leave the database unchanged. Removal is permanent;
+  this does not provide an audit trail or update the starting-hand snapshot.
+- `finish_game(game_id, winner_identifier, final_scores, placements)` records the
+  reported outcome. Both dictionaries must contain every participant, keyed by name,
+  alias or ID. Placements are supplied, never inferred from scores. A single reported
+  winner is supported; tied winners require a future schema/tool extension. Repeating
+  the same call updates existing records rather than creating duplicates.
+- `add_game_note(game_id, note)` appends context without replacing previous notes.
+- `get_game_notes(game_id)` retrieves that context. Notes can identify simulated
+  turns, but do not exclude them from statistics.
+- `log_complete_turn(..., auto_cleanup=False)` disables inferred cleanup for complex
+  turns. Record actual cleanup, trash, gain, reveal and discard events separately
+  with `log_game_event`. This option does not change treasure inference or reconstruct
+  interleaved action/draw order. Existing calls retain automatic cleanup by default.
+- `get_player_stats` now counts only games with a recorded placement. Simulated games
+  with recorded placements remain included. Turn logs do not guarantee event order.
+
+### Example requests after restarting Claude
+
+1. “Inspect G-520 Turn 3. Remove only Dad's incorrectly recorded CLEANUP of one
+   Estate; keep the TRASH event. Show the turn log again.”
+2. “Add a note to G-520: Turns 1–2 were reported gameplay; Turns 3–10 were simulated.”
+3. “Record final results for G-520 using the scores and placements I provide.
+   Ask me for any missing results; do not invent them.”
+4. “Read G-520's notes before interpreting its history.”
+
+These examples are instructions to run deliberately, not changes applied by the
+code update. The server does not calculate final deck composition or scores.
+
+### Offline tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Tests mock database connections and do not modify Neon. Follow with a manual
+end-to-end test against a disposable game/database to verify your deployed schema.
+
+## Ordered event recording
+
+Apply `migrations/001_game_event_order.sql` once using Neon SQL Editor. This adds
+`recorded_order`, an automatically assigned insertion sequence, and an index.
+The migration gives existing rows numbers in scan order: **those numbers cannot
+recover historical chronology**. For new records, view the table sorted by
+`recorded_order` ascending (filter game and turn as needed). SQL queries must use
+`ORDER BY recorded_order`; physical table display order is never guaranteed.
+`get_turn_log` uses that ordering after migration and warns if it is missing.
+
+Use `log_ordered_events` with a list of `{action_type, card_identifier, quantity}`
+objects in the exact reported sequence. For example: PLAY Smithy, DRAW Copper x3,
+PLAY Copper x3, BUY Silver, CLEANUP Estate. Multiple draw events can describe the
+individual cards drawn. This tool does not infer treasures or cleanup or enforce
+Dominion rules. Log the starting hand separately. Do not send the same events via
+both this tool and `log_complete_turn`, and do not retry a successful write (no
+deduplication yet). Calls append; they do not backdate corrections into a sequence.
+
+Existing tools also receive sequence values automatically after migration, but
+`log_complete_turn` still groups Action plays before draws. Use the ordered tool
+when those actions interleave. Concurrent writes from other tools can interleave
+with batches; use one recording session/tool stream for a game's announcements.

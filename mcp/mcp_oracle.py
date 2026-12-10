@@ -2,6 +2,7 @@ from fastmcp import FastMCP
 import psycopg2
 from psycopg2.extras import DictCursor
 import os
+from pydantic import BaseModel, Field
 
 # Initialize FastMCP Server
 mcp = FastMCP("Dominion Oracle")
@@ -46,12 +47,14 @@ def resolve_card_id(cur, card_identifier: str) -> str:
 
 @mcp.tool()
 def get_player_stats(player_identifier: str) -> str:
-    """Retrieves win/loss record for a specific player (can use name, alias, or ID)."""
+    """Retrieves stats for games with recorded placements. Includes simulated games;
+    check game notes for provenance. Accepts player name, alias or ID.
+    """
     conn = get_db_connection()
     cur = conn.cursor()
     actual_player_id = resolve_player_id(cur, player_identifier)
     
-    query = "SELECT COUNT(*) as games_played, COUNT(CASE WHEN placement = 1 THEN 1 END) as wins, AVG(score) as avg_score FROM gameplayers WHERE player_id = %s;"
+    query = "SELECT COUNT(*) as games_played, COUNT(CASE WHEN placement = 1 THEN 1 END) as wins, AVG(score) as avg_score FROM gameplayers WHERE player_id = %s AND placement IS NOT NULL;"
     cur.execute(query, (actual_player_id,))
     row = cur.fetchone()
     cur.close()
@@ -61,14 +64,40 @@ def get_player_stats(player_identifier: str) -> str:
         return f"No data found for player {actual_player_id}."
         
     win_rate = (row['wins'] / row['games_played']) * 100
-    return f"Player {actual_player_id} Stats:\n- Games Played: {row['games_played']}\n- Wins: {row['wins']} ({win_rate:.1f}% Win Rate)\n- Avg Score: {row['avg_score']:.1f} VP"
+    return f"Player {actual_player_id} Stats:\n- Games Played: {row['games_played']}\n- Wins: {row['wins']} ({win_rate:.1f}% Win Rate)\n- Avg Score: {format(row['avg_score'], '.1f') if row['avg_score'] is not None else 'unknown'} VP"
+
+class RecordedEvent(BaseModel):
+    """A reported event, not a rules-validated move."""
+    action_type: str = Field(min_length=1)
+    card_identifier: str = Field(min_length=1)
+    quantity: int = Field(gt=0)
+
+
+def has_recorded_order(cur) -> bool:
+    cur.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = 'gameevents'::regclass
+              AND attname = 'recorded_order' AND NOT attisdropped
+        );
+    """)
+    return bool(cur.fetchone()[0])
+
 
 @mcp.tool()
 def get_turn_log(game_id: str, turn_number: int) -> str:
-    """Retrieves the exact sequence of events for all players on a specific turn."""
+    """Retrieves events in insertion sequence after the event-order migration.
+
+    Existing rows numbered by the migration are not verified chronological history.
+    Sequence reflects supplied order, never a rules-based reordering of actions.
+    """
     conn = get_db_connection()
     cur = conn.cursor()
-    query = "SELECT player_id, action_type, card_id, quantity FROM gameevents WHERE game_id = %s AND turn_number = %s;"
+    ordered = has_recorded_order(cur)
+    query = "SELECT player_id, action_type, card_id, quantity FROM gameevents WHERE game_id = %s AND turn_number = %s"
+    if ordered:
+        query += " ORDER BY recorded_order"
+    query += ";"
     cur.execute(query, (game_id, turn_number))
     rows = cur.fetchall()
     cur.close()
@@ -78,6 +107,10 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
         return f"No events found for {game_id} on Turn {turn_number}."
         
     log_output = f"--- Activity for {game_id}, Turn {turn_number} ---\n"
+    if ordered:
+        log_output += "Insertion order (pre-migration events may not be chronological).\n"
+    else:
+        log_output += "WARNING: order is unspecified. Apply migrations/001_game_event_order.sql.\n"
     current_player = None
     for row in rows:
         if row['player_id'] != current_player:
@@ -94,13 +127,17 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
 @mcp.tool()
 def log_complete_turn(game_id: str, player_identifier: str, turn_number: int, 
                       starting_hand: dict[str, int], played_cards: dict[str, int], 
-                      buys: dict[str, int], mid_turn_draws: list[str] = None) -> str:
+                      buys: dict[str, int], mid_turn_draws: list[str] = None,
+                      auto_cleanup: bool = True) -> str:
     """
     Orchestrates logging an entire active turn sequence for a player.
     Logs starting hand, explicit plays, intermediate card DRAWS from actions, buys, 
     and automatically calculates unplayed cards as CLEANUP events.
     
-    Strictly orders inserts: Action PLAYS -> DRAWs -> Treasure PLAYS -> BUYS -> CLEANUP.
+    Groups inserts: Action PLAYS -> DRAWs -> Treasure PLAYS -> BUYS -> CLEANUP.
+    Set auto_cleanup=False for turns with trash/discard effects, then record actual
+    CLEANUP and other events explicitly with log_game_event. This records reports;
+    it does not validate Dominion rules.
     """
     conn = get_db_connection()
     cur = conn.cursor()
@@ -210,7 +247,7 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
 
         # 6. FIFTH: Explicitly log whatever remains untouched as CLEANUP
         for card_name, remaining_qty in leftovers.items():
-            if remaining_qty > 0:
+            if auto_cleanup and remaining_qty > 0:
                 actual_card_id = resolve_card_id(cur, card_name)
                 cur.execute("""
                     INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) 
@@ -247,6 +284,46 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     finally:
         cur.close()
         conn.close()
+
+@mcp.tool()
+def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
+                       events: list[RecordedEvent]) -> str:
+    """Appends reported events in exactly the supplied order, atomically.
+
+    Use for interleaved PLAY/DRAW sequences, treasures, BUY, TRASH, REVEAL and
+    CLEANUP. No treasure or cleanup inference and no game-rule checking. Do not
+    also submit the same events through log_complete_turn. Requires the event-order
+    migration. Appends to existing events; cannot insert before earlier events.
+    Repeating a request inserts duplicates. Starting hands are logged separately.
+    """
+    if not events:
+        return "No events supplied; nothing recorded."
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            if not has_recorded_order(cur):
+                raise ValueError("Apply migrations/001_game_event_order.sql before using ordered events.")
+            # Serializes batches from this tool for the same game and turn.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"{game_id}:{turn_number}",))
+            player_id = resolve_player_id(cur, player_identifier)
+            for event in events:
+                card_id = resolve_card_id(cur, event.card_identifier)
+                action = event.action_type.strip().upper()
+                if not action:
+                    raise ValueError("Action type must not be blank.")
+                cur.execute("""
+                    INSERT INTO gameevents
+                        (game_id, player_id, turn_number, action_type, card_id, quantity)
+                    VALUES (%s, %s, %s, %s, %s, %s);
+                """, (game_id, player_id, turn_number, action, card_id, event.quantity))
+        conn.commit()
+        return f"Recorded {len(events)} ordered events for {player_id} in {game_id}, Turn {turn_number}."
+    except Exception as e:
+        conn.rollback()
+        return f"Failed to log ordered events: {e}"
+    finally:
+        conn.close()
+
 
 @mcp.tool()
 def start_smart_game(player_names: list[str], expansion_set: str = "Base", notes: str = "") -> str:
@@ -318,6 +395,138 @@ def register_cards(card_names: list[str], expansion_set: str) -> str:
         return f"Error: {e}"
     finally:
         if conn: conn.close()
+
+@mcp.tool()
+def remove_game_event(game_id: str, player_identifier: str, turn_number: int,
+                      action_type: str, card_identifier: str, quantity: int) -> str:
+    """Removes one incorrectly recorded event matching all supplied fields exactly.
+
+    Inspect get_turn_log first. Use only to correct a reported recording mistake,
+    never to enforce game rules. Refuses ambiguous matches; does not change hands
+    or other events. This permanently removes the row (no audit history).
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            player_id = resolve_player_id(cur, player_identifier)
+            card_id = resolve_card_id(cur, card_identifier)
+            # ctid is used only within this locked transaction, never as a public ID.
+            cur.execute("""
+                SELECT ctid::text FROM gameevents
+                WHERE game_id = %s AND player_id = %s AND turn_number = %s
+                  AND action_type = %s AND card_id = %s AND quantity = %s
+                FOR UPDATE;
+            """, (game_id, player_id, turn_number, action_type.strip().upper(), card_id, quantity))
+            matches = cur.fetchall()
+            if len(matches) != 1:
+                conn.rollback()
+                return f"No changes made: expected one matching event, found {len(matches)}."
+            cur.execute("DELETE FROM gameevents WHERE ctid = %s::tid;", (matches[0][0],))
+            if cur.rowcount != 1:
+                raise ValueError("Event changed before removal; retry after inspecting the log.")
+        conn.commit()
+        return f"Removed one {action_type.strip().upper()} event for {player_id} in {game_id}, Turn {turn_number}."
+    except Exception as e:
+        conn.rollback()
+        return f"Failed to remove event: {e}"
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def finish_game(game_id: str, winner_identifier: str,
+                final_scores: dict[str, int], placements: dict[str, int]) -> str:
+    """Records reported final scores, placements and a single winner atomically.
+
+    Supply every registered player in both dictionaries, using names, aliases or
+    IDs as keys. Does not calculate scores or judge legality. Requires one player
+    in first place because games.winner_id stores a single winner. Can be called
+    again with complete corrected results; identical calls do not add rows.
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT game_id FROM games WHERE game_id = %s FOR UPDATE;", (game_id,))
+            if not cur.fetchone():
+                raise ValueError(f"Game {game_id} was not found.")
+            cur.execute("SELECT player_id FROM gameplayers WHERE game_id = %s FOR UPDATE;", (game_id,))
+            roster = {row[0] for row in cur.fetchall()}
+            scores = {}
+            ranks = {}
+            for values, resolved in ((final_scores, scores), (placements, ranks)):
+                for identifier, value in values.items():
+                    if type(value) is not int:
+                        raise ValueError("Scores and placements must be integers.")
+                    player_id = resolve_player_id(cur, identifier)
+                    if player_id in resolved:
+                        raise ValueError(f"Multiple identifiers refer to {player_id}.")
+                    resolved[player_id] = value
+            if not roster or set(scores) != roster or set(ranks) != roster:
+                raise ValueError("Provide scores and placements for exactly all players in this game.")
+            if any(rank < 1 for rank in ranks.values()):
+                raise ValueError("Placements must be positive integers.")
+            winner_id = resolve_player_id(cur, winner_identifier)
+            if {pid for pid, rank in ranks.items() if rank == 1} != {winner_id}:
+                raise ValueError("Reported winner must be the only player with placement 1; tied winners are not supported.")
+            for player_id in sorted(roster):
+                cur.execute("""
+                    UPDATE gameplayers SET score = %s, placement = %s
+                    WHERE game_id = %s AND player_id = %s;
+                """, (scores[player_id], ranks[player_id], game_id, player_id))
+            cur.execute("UPDATE games SET winner_id = %s, winning_score = %s WHERE game_id = %s;",
+                        (winner_id, scores[winner_id], game_id))
+        conn.commit()
+        return f"Recorded final results for {game_id}: winner {winner_id}, {scores[winner_id]} VP."
+    except Exception as e:
+        conn.rollback()
+        return f"Failed to finish game: {e}"
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def add_game_note(game_id: str, note: str) -> str:
+    """Appends a game note, e.g. 'Turns 1-2 observed; Turns 3-10 simulated'.
+
+    Notes label context only; simulated events are NOT automatically excluded
+    from statistics. Do not replace existing notes or invent provenance.
+    """
+    if not note.strip():
+        return "No changes made: note must not be blank."
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE games SET notes = CONCAT_WS(E'\\n', NULLIF(notes, ''), %s)
+                WHERE game_id = %s;
+            """, (note.strip(), game_id))
+            if cur.rowcount != 1:
+                raise ValueError(f"Game {game_id} was not found.")
+        conn.commit()
+        return f"Added note to {game_id}. Simulated events remain included in statistics."
+    except Exception as e:
+        conn.rollback()
+        return f"Failed to add note: {e}"
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def get_game_notes(game_id: str) -> str:
+    """Retrieves game context notes, including any recorded simulation labels.
+
+    Consult before interpreting a game's history; absence of a simulation note
+    does not prove events were observed. Notes do not filter statistics.
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT notes FROM games WHERE game_id = %s;", (game_id,))
+            row = cur.fetchone()
+        return (row[0] or "No notes recorded.") if row else f"Game {game_id} was not found."
+    finally:
+        conn.close()
+
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")
