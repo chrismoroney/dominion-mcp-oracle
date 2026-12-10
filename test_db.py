@@ -21,16 +21,16 @@ def test_connection():
             SELECT g.game_id, p.first_name, g.winning_score 
             FROM games g
             JOIN players p ON g.winner_id = p.player_id
-            WHERE g.game_id = 'G-001';
+            WHERE g.game_id = 'G-300';
         """)
         
         result = cursor.fetchone()
         
         if result:
             print("✅ Connection Successful!")
-            print(f"🏆 Query Result: The winner of Game {result[0][4]} was {result[1]} with {result[2]} VP.")
+            print(f"🏆 Query Result: The winner of Game {result[0]} was {result[1]} with {result[2]} VP.")
         else:
-            print("⚠️ Connected, but Game G-001 wasn't found in the database.")
+            print("⚠️ Connected, but Game G-300 wasn't found in the database.")
 
         cursor.close()
         conn.close()
