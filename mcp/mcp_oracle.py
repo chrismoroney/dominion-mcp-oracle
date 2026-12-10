@@ -2,6 +2,7 @@ from fastmcp import FastMCP
 import psycopg2
 from psycopg2.extras import DictCursor
 import os
+import re
 from pydantic import BaseModel, Field
 
 # Initialize FastMCP Server
@@ -28,18 +29,28 @@ def resolve_player_id(cur, player_identifier: str) -> str:
     return row[0] if row else player_identifier
 
 def resolve_card_id(cur, card_identifier: str) -> str:
-    """Strictly resolves to a card_id existing in the cards table."""
+    """Resolve an explicit coded ID first, otherwise an unambiguous card name.
+
+    Legacy rows with name-based IDs are never selected. Ambiguous names require
+    an explicit card ID instead of silently choosing one expansion's card.
+    """
+    identifier = card_identifier.strip()
     cur.execute("""
-        SELECT card_id FROM cards 
-        WHERE LOWER(card_id) = LOWER(%s) OR LOWER(name) = LOWER(%s) 
-        LIMIT 1;
-    """, (card_identifier, card_identifier))
-    row = cur.fetchone()
-    
-    if not row:
-        raise ValueError(f"Card '{card_identifier}' is not registered in the database.")
-    
-    return row[0]
+        SELECT card_id FROM cards
+        WHERE card_id ~ '^[A-Za-z]+[0-9]+$' AND LOWER(card_id) = LOWER(%s);
+    """, (identifier,))
+    rows = cur.fetchall()
+    if not rows:
+        cur.execute("""
+            SELECT card_id FROM cards
+            WHERE card_id ~ '^[A-Za-z]+[0-9]+$' AND LOWER(name) = LOWER(%s);
+        """, (identifier,))
+        rows = cur.fetchall()
+    if not rows:
+        raise ValueError(f"Card '{identifier}' has no registered coded ID. Register it with its official ID; do not invent one.")
+    if len(rows) > 1:
+        raise ValueError(f"Card '{identifier}' is ambiguous; supply an explicit card ID.")
+    return rows[0][0]
 
 # ==========================================
 # READ TOOLS (Analytics)
@@ -382,19 +393,69 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
         conn.close()
 
 @mcp.tool()
-def register_cards(card_names: list[str], expansion_set: str) -> str:
-    """Registers new cards into the master cards table."""
+def register_cards(cards: dict[str, str], expansion_set: str) -> str:
+    """Registers explicitly supplied coded IDs mapped to names, e.g. {"B027": "Copper"}.
+
+    IDs must be letters followed by digits. Never invent IDs or use names as IDs.
+    Use existing cards for game logging; registration is only for adding catalog
+    entries. Rejects a different ID for the same name/expansion and conflicting
+    metadata for an existing ID. Identical registrations are skipped, atomically.
+    This does not populate costs or other card metadata.
+    """
+    conn = None
     try:
+        expansion = expansion_set.strip()
+        if not expansion:
+            raise ValueError("Expansion must not be blank.")
+        prepared = {}
+        names = set()
+        for supplied_id, supplied_name in cards.items():
+            card_id = supplied_id.strip().upper()
+            name = supplied_name.strip()
+            if not re.fullmatch(r"[A-Z]+[0-9]+", card_id):
+                raise ValueError(f"Invalid card ID '{supplied_id}': use letters followed by digits, e.g. B027.")
+            if not name:
+                raise ValueError("Card name must not be blank.")
+            if card_id in prepared or name.casefold() in names:
+                raise ValueError("Duplicate ID or name in registration batch.")
+            prepared[card_id] = name
+            names.add(name.casefold())
+        if not prepared:
+            return "No cards supplied; nothing registered."
         conn = get_db_connection()
+        inserted = skipped = 0
         with conn.cursor() as cur:
-            for name in card_names:
-                cur.execute("INSERT INTO cards (card_id, name, expansion) VALUES (%s, %s, %s) ON CONFLICT (card_id) DO NOTHING;", (name, name, expansion_set))
+            # Serialize catalog writes so concurrent registrations cannot both pass
+            # the duplicate check. No schema migration is required.
+            cur.execute("LOCK TABLE cards IN SHARE ROW EXCLUSIVE MODE;")
+            for card_id, name in prepared.items():
+                cur.execute("""
+                    SELECT card_id, name, expansion FROM cards
+                    WHERE LOWER(card_id) = LOWER(%s)
+                       OR (LOWER(name) = LOWER(%s) AND LOWER(expansion) = LOWER(%s));
+                """, (card_id, name, expansion))
+                matches = cur.fetchall()
+                if matches:
+                    identical = (len(matches) == 1
+                                 and matches[0][0].casefold() == card_id.casefold()
+                                 and matches[0][1].casefold() == name.casefold()
+                                 and (matches[0][2] or '').casefold() == expansion.casefold())
+                    if not identical:
+                        raise ValueError(f"Card '{card_id}' / '{name}' conflicts with an existing ID or name/expansion. No cards were registered.")
+                    skipped += 1
+                    continue
+                cur.execute("INSERT INTO cards (card_id, name, expansion) VALUES (%s, %s, %s);",
+                            (card_id, name, expansion))
+                inserted += 1
         conn.commit()
-        return f"Successfully registered {len(card_names)} cards."
+        return f"Registered {inserted} cards; skipped {skipped} identical existing cards."
     except Exception as e:
-        return f"Error: {e}"
+        if conn is not None:
+            conn.rollback()
+        return f"Failed to register cards: {e}"
     finally:
-        if conn: conn.close()
+        if conn is not None:
+            conn.close()
 
 @mcp.tool()
 def remove_game_event(game_id: str, player_identifier: str, turn_number: int,

@@ -92,3 +92,23 @@ Existing tools also receive sequence values automatically after migration, but
 `log_complete_turn` still groups Action plays before draws. Use the ordered tool
 when those actions interleave. Concurrent writes from other tools can interleave
 with batches; use one recording session/tool stream for a game's announcements.
+
+## Card catalog integrity
+
+`register_cards` now requires an explicit ID-to-name mapping, for example:
+
+```json
+{"cards": {"B027": "Copper"}, "expansion_set": "Base"}
+```
+
+The old `card_names` argument is no longer accepted. Never invent IDs to satisfy
+this schema. IDs are normalized to uppercase and must contain letters followed
+by digits. Identical registrations are skipped; conflicting IDs or duplicate
+name/expansion pairs reject the whole transaction. Costs and other metadata must
+still be populated separately. Registration briefly locks the cards table against
+concurrent writes while checking and inserting catalog entries.
+
+Card lookup ignores legacy rows whose IDs do not match the coded format and
+requires an explicit ID when a name matches multiple valid entries. Existing bad
+rows and references are not automatically deleted or repaired. Restart Claude
+Desktop after updating so it reloads the new tool schema. No migration is required.
