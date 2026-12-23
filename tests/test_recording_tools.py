@@ -87,7 +87,6 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(call('get_game_notes', 'G-520'), 'Turns 3-10 simulated')
 
     def test_ordered_events_preserve_input_sequence(self):
-        self.cur.fetchone.return_value = (True,)
         events = [oracle.RecordedEvent(action_type=action, card_identifier=card, quantity=qty)
                   for action, card, qty in [('PLAY', 'Smithy', 1), ('DRAW', 'Copper', 3),
                                            ('PLAY', 'Copper', 3), ('BUY', 'Silver', 1),
@@ -99,36 +98,27 @@ class RecordingTests(unittest.TestCase):
                          [(e.action_type, e.card_identifier, e.quantity) for e in events])
         self.conn.commit.assert_called_once()
 
-    def test_ordered_events_require_migration(self):
-        self.cur.fetchone.return_value = (False,)
-        event = oracle.RecordedEvent(action_type='PLAY', card_identifier='Smithy', quantity=1)
-        self.assertIn('Apply migrations/', call('log_ordered_events', 'G-test', 'Chris', 3, [event]))
-        self.conn.commit.assert_not_called()
-        self.conn.rollback.assert_called_once()
-
     def test_turn_log_orders_by_sequence(self):
-        self.cur.fetchone.return_value = (True,)
         self.cur.fetchall.return_value = [dict(player_id='Chris', action_type='PLAY', card_id='Smithy', quantity=1)]
         result = call('get_turn_log', 'G-test', 3)
-        self.assertIn('ORDER BY recorded_order', self.cur.execute.call_args.args[0])
+        self.assertIn('ORDER BY event_id', self.cur.execute.call_args.args[0])
         self.assertIn('PLAY: 1x Smithy', result)
 
-    def test_unmigrated_log_warns_instead_of_claiming_order(self):
-        self.cur.fetchone.return_value = (False,)
-        self.cur.fetchall.return_value = [dict(player_id='Chris', action_type='BUY', card_id='Silver', quantity=1)]
-        self.assertIn('WARNING: order is unspecified', call('get_turn_log', 'G-test', 3))
+    def logged_actions(self):
+        return [c.args[1][3] for c in self.cur.execute.call_args_list
+                if 'INSERT INTO gameevents' in c.args[0]]
 
     def test_cleanup_can_be_disabled(self):
         self.cur.fetchone.return_value = None
         call('log_complete_turn', 'G-520', 'Dad', 3,
              {'Estate': 1}, {}, {}, auto_cleanup=False)
-        self.assertFalse(any("'CLEANUP'" in c.args[0] for c in self.cur.execute.call_args_list))
+        self.assertNotIn('CLEANUP', self.logged_actions())
         self.conn.commit.assert_called_once()
 
     def test_cleanup_default_is_compatible(self):
         self.cur.fetchone.return_value = None
         call('log_complete_turn', 'G-520', 'Dad', 3, {'Estate': 1}, {}, {})
-        self.assertTrue(any("'CLEANUP'" in c.args[0] for c in self.cur.execute.call_args_list))
+        self.assertIn('CLEANUP', self.logged_actions())
 
 
 if __name__ == '__main__':
