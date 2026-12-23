@@ -44,10 +44,13 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
   turns, but do not exclude them from statistics.
 - `log_complete_turn(..., auto_cleanup=False)` disables inferred cleanup for complex
   turns. Record actual cleanup, trash, gain, reveal and discard events separately
-  with `log_game_event`. This option does not change treasure inference or reconstruct
+  with `log_game_event`. This option does not affect treasure plays or reconstruct
   interleaved action/draw order. Existing calls retain automatic cleanup by default.
+- `log_complete_turn` records Treasures exactly as listed in `played_cards`. Use a zero
+  (`{"Copper": 0}`) to report that none were played. If no Treasure is listed, it infers
+  the fewest needed to pay for the buys and returns a warning, since that can undercount.
 - `get_player_stats` now counts only games with a recorded placement. Simulated games
-  with recorded placements remain included. Turn logs do not guarantee event order.
+  with recorded placements remain included. Turn logs list events in recorded order.
 
 ### Example requests after restarting Claude
 
@@ -64,7 +67,7 @@ code update. The server does not calculate final deck composition or scores.
 ### Offline tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+venv/bin/python -m unittest discover -s tests -v
 ```
 
 Tests mock database connections and do not modify Neon. Follow with a manual
@@ -72,13 +75,9 @@ end-to-end test against a disposable game/database to verify your deployed schem
 
 ## Ordered event recording
 
-Apply `migrations/001_game_event_order.sql` once using Neon SQL Editor. This adds
-`recorded_order`, an automatically assigned insertion sequence, and an index.
-The migration gives existing rows numbers in scan order: **those numbers cannot
-recover historical chronology**. For new records, view the table sorted by
-`recorded_order` ascending (filter game and turn as needed). SQL queries must use
-`ORDER BY recorded_order`; physical table display order is never guaranteed.
-`get_turn_log` uses that ordering after migration and warns if it is missing.
+Events are ordered by `gameevents.event_id`, which the database assigns as each row
+is inserted. No migration is needed. SQL queries must use `ORDER BY event_id`;
+physical table display order is never guaranteed.
 
 Use `log_ordered_events` with a list of `{action_type, card_identifier, quantity}`
 objects in the exact reported sequence. For example: PLAY Smithy, DRAW Copper x3,
@@ -88,8 +87,7 @@ Dominion rules. Log the starting hand separately. Do not send the same events vi
 both this tool and `log_complete_turn`, and do not retry a successful write (no
 deduplication yet). Calls append; they do not backdate corrections into a sequence.
 
-Existing tools also receive sequence values automatically after migration, but
-`log_complete_turn` still groups Action plays before draws. Use the ordered tool
+`log_complete_turn` groups Action plays before draws. Use the ordered tool
 when those actions interleave. Concurrent writes from other tools can interleave
 with batches; use one recording session/tool stream for a game's announcements.
 

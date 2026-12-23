@@ -84,31 +84,16 @@ class RecordedEvent(BaseModel):
     quantity: int = Field(gt=0)
 
 
-def has_recorded_order(cur) -> bool:
-    cur.execute("""
-        SELECT EXISTS (
-            SELECT 1 FROM pg_attribute
-            WHERE attrelid = 'gameevents'::regclass
-              AND attname = 'recorded_order' AND NOT attisdropped
-        );
-    """)
-    return bool(cur.fetchone()[0])
-
-
 @mcp.tool()
 def get_turn_log(game_id: str, turn_number: int) -> str:
-    """Retrieves events in insertion sequence after the event-order migration.
+    """Retrieves a turn's events in the order they were recorded (by event_id).
 
-    Existing rows numbered by the migration are not verified chronological history.
-    Sequence reflects supplied order, never a rules-based reordering of actions.
+    This is the recording order, which matches play order only if events were
+    logged as they happened. Corrections added later appear after earlier events.
     """
     conn = get_db_connection()
     cur = conn.cursor()
-    ordered = has_recorded_order(cur)
-    query = "SELECT player_id, action_type, card_id, quantity FROM gameevents WHERE game_id = %s AND turn_number = %s"
-    if ordered:
-        query += " ORDER BY recorded_order"
-    query += ";"
+    query = "SELECT player_id, action_type, card_id, quantity FROM gameevents WHERE game_id = %s AND turn_number = %s ORDER BY event_id;"
     cur.execute(query, (game_id, turn_number))
     rows = cur.fetchall()
     cur.close()
@@ -118,10 +103,7 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
         return f"No events found for {game_id} on Turn {turn_number}."
         
     log_output = f"--- Activity for {game_id}, Turn {turn_number} ---\n"
-    if ordered:
-        log_output += "Insertion order (pre-migration events may not be chronological).\n"
-    else:
-        log_output += "WARNING: order is unspecified. Apply migrations/001_game_event_order.sql.\n"
+    log_output += "Recorded order (later corrections appear last).\n"
     current_player = None
     for row in rows:
         if row['player_id'] != current_player:
@@ -135,6 +117,29 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
 # WRITE TOOLS (Data Entry & Setup)
 # ==========================================
 
+def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, int],
+                    bought: dict[str, int]) -> dict[str, int]:
+    """Guesses the fewest basic Treasures that pay for the buys. All keys are card IDs."""
+    def card_value(card_id, column):
+        cur.execute(f"SELECT {column} FROM cards WHERE card_id = %s;", (card_id,))
+        row = cur.fetchone()
+        return (row[0] or 0) if row else 0
+
+    needed = sum(card_value(card_id, 'cost_coin') * qty for card_id, qty in bought.items() if qty > 0)
+    needed -= sum(card_value(card_id, 'plus_coin') * qty for card_id, qty in played_actions.items() if qty > 0)
+
+    used = {}
+    for name, value in (("Gold", 3), ("Silver", 2), ("Copper", 1)):
+        if needed <= 0:
+            break
+        card_id = resolve_card_id(cur, name)
+        quantity = min(available.get(card_id, 0), (needed + value - 1) // value)
+        if quantity > 0:
+            used[card_id] = quantity
+            needed -= quantity * value
+    return used
+
+
 @mcp.tool()
 def log_complete_turn(game_id: str, player_identifier: str, turn_number: int, 
                       starting_hand: dict[str, int], played_cards: dict[str, int], 
@@ -145,6 +150,12 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
     Logs starting hand, explicit plays, intermediate card DRAWS from actions, buys, 
     and automatically calculates unplayed cards as CLEANUP events.
     
+    Include every Treasure played in played_cards, e.g. {"Smithy": 1, "Copper": 3}; they
+    are recorded exactly as given, even beyond the cost of the buys. If a Treasure was
+    held but not played, or none were played, say so with a zero, e.g. {"Copper": 0}.
+    Only when played_cards names no Treasure at all are Treasure plays inferred from the
+    cost of the buys; that can undercount, and the result says when it happened.
+
     Groups inserts: Action PLAYS -> DRAWs -> Treasure PLAYS -> BUYS -> CLEANUP.
     Set auto_cleanup=False for turns with trash/discard effects, then record actual
     CLEANUP and other events explicitly with log_game_event. This records reports;
@@ -156,117 +167,76 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
     try:
         actual_player_id = resolve_player_id(cur, player_identifier)
         
+        # Key everything by card ID so names, casing and IDs can be mixed freely.
+        def by_card_id(cards):
+            totals = {}
+            for card_name, quantity in cards.items():
+                card_id = resolve_card_id(cur, card_name)
+                totals[card_id] = totals.get(card_id, 0) + quantity
+            return totals
+
+        hand = by_card_id(starting_hand)
+        played = by_card_id(played_cards)
+        bought = by_card_id(buys)
+        draws = [resolve_card_id(cur, card_name) for card_name in mid_turn_draws or []]
+
+        def log_event(action, card_id, quantity):
+            cur.execute("""
+                INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity)
+                VALUES (%s, %s, %s, %s, %s, %s);
+            """, (game_id, actual_player_id, turn_number, action, card_id, quantity))
+
         # 1. Log the starting hand state
-        for card_name, quantity in starting_hand.items():
-            actual_card_id = resolve_card_id(cur, card_name)
+        for card_id, quantity in hand.items():
             cur.execute("""
                 INSERT INTO turnstartinghands (game_id, player_id, turn_number, card_id, quantity) 
                 VALUES (%s, %s, %s, %s, %s);
-            """, (game_id, actual_player_id, turn_number, actual_card_id, quantity))
+            """, (game_id, actual_player_id, turn_number, card_id, quantity))
 
-        # Core Fix: Separate treasures from explicit action input payloads
-        treasures_to_ignore = {"Copper", "Silver", "Gold"}
-        filtered_played_cards = {k: v for k, v in played_cards.items() if k not in treasures_to_ignore}
+        cur.execute("SELECT card_id FROM cards WHERE is_treasure AND card_id = ANY(%s);", (list({*hand, *draws, *played}),))
+        treasure_ids = {row[0] for row in cur.fetchall()}
+        played_treasures = {k: v for k, v in played.items() if k in treasure_ids}
+        played_actions = {k: v for k, v in played.items() if k not in treasure_ids}
 
         # 2. FIRST: Log explicit action card plays
-        for card_name, quantity in filtered_played_cards.items():
-            if quantity <= 0: continue
-            actual_card_id = resolve_card_id(cur, card_name)
-            cur.execute("""
-                INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) 
-                VALUES (%s, %s, %s, 'PLAY', %s, %s);
-            """, (game_id, actual_player_id, turn_number, actual_card_id, quantity))
+        for card_id, quantity in played_actions.items():
+            if quantity > 0:
+                log_event('PLAY', card_id, quantity)
 
-        # 3. SECOND: Log immediate mid-turn action card DRAWS chronologically right after actions
-        leftovers = starting_hand.copy()
-        if mid_turn_draws:
-            for card_name in mid_turn_draws:
-                actual_card_id = resolve_card_id(cur, card_name)
-                cur.execute("""
-                    INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) 
-                    VALUES (%s, %s, %s, 'DRAW', %s, %s);
-                """, (game_id, actual_player_id, turn_number, actual_card_id, 1))
-                
-                # Add newly drawn cards into hand inventory so math tracks their subsequent play or cleanup
-                if card_name in leftovers:
-                    leftovers[card_name] += 1
-                else:
-                    leftovers[card_name] = 1
+        # 3. SECOND: Log mid-turn DRAWS right after actions, tracking them as in hand
+        leftovers = hand.copy()
+        for card_id in draws:
+            log_event('DRAW', card_id, 1)
+            leftovers[card_id] = leftovers.get(card_id, 0) + 1
+        for card_id, quantity in played_actions.items():
+            if card_id in leftovers:
+                leftovers[card_id] -= quantity
 
-        # Deduct used action cards from hand inventory tracking
-        for card_name, played_qty in filtered_played_cards.items():
-            if card_name in leftovers:
-                leftovers[card_name] -= played_qty
-
-        # Math prep: Look up total purchase cost from the DB schema
-        total_coins_needed = 0
-        for card_name, buy_qty in buys.items():
-            actual_buy_card_id = resolve_card_id(cur, card_name)
-            cur.execute("SELECT cost_coin FROM cards WHERE card_id = %s;", (actual_buy_card_id,))
-            cost_row = cur.fetchone()
-            card_cost = cost_row['cost_coin'] if cost_row and cost_row['cost_coin'] is not None else 0
-            total_coins_needed += card_cost * buy_qty
-
-        # Math prep: Offset cost by virtual coins generated from played action cards
-        virtual_coins = 0
-        cur.execute("""
-            SELECT column_name FROM information_schema.columns 
-            WHERE table_name='cards' AND column_name='plus_coin';
-        """)
-        has_plus_coin = cur.fetchone() is not None
-
-        if has_plus_coin:
-            for card_name, play_qty in filtered_played_cards.items():
-                if play_qty <= 0: continue
-                actual_play_id = resolve_card_id(cur, card_name)
-                cur.execute("SELECT plus_coin FROM cards WHERE card_id = %s;", (actual_play_id,))
-                coin_row = cur.fetchone()
-                if coin_row and coin_row['plus_coin']:
-                    virtual_coins += coin_row['plus_coin'] * play_qty
-
-        total_coins_needed = max(0, total_coins_needed - virtual_coins)
-
-        # 4. THIRD: Process and log physical Treasures needed to fund the balance
-        treasure_values = {"Gold": 3, "Silver": 2, "Copper": 1}
-        for t_card in ["Gold", "Silver", "Copper"]:
-            if total_coins_needed <= 0: break
-            if t_card in leftovers and leftovers[t_card] > 0:
-                val = treasure_values[t_card]
-                available = leftovers[t_card]
-                
-                needed = (total_coins_needed + val - 1) // val
-                used = min(available, needed)
-                
-                if used > 0:
-                    actual_t_id = resolve_card_id(cur, t_card)
-                    cur.execute("""
-                        INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) 
-                        VALUES (%s, %s, %s, 'PLAY', %s, %s);
-                    """, (game_id, actual_player_id, turn_number, actual_t_id, used))
-                    
-                    leftovers[t_card] -= used
-                    total_coins_needed -= (used * val)
+        # 4. THIRD: Log Treasures as reported, inferring them only if none were named
+        inferred = not played_treasures and any(leftovers.get(card_id, 0) > 0 for card_id in treasure_ids)
+        if inferred:
+            played_treasures = infer_treasures(cur, leftovers, played_actions, bought)
+        for card_id, quantity in played_treasures.items():
+            if quantity > 0:
+                log_event('PLAY', card_id, quantity)
+                if card_id in leftovers:
+                    leftovers[card_id] -= quantity
 
         # 5. FOURTH: Log purchases (BUY)
-        for card_name, quantity in buys.items():
-            if quantity <= 0: continue
-            actual_card_id = resolve_card_id(cur, card_name)
-            cur.execute("""
-                INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) 
-                VALUES (%s, %s, %s, 'BUY', %s, %s);
-            """, (game_id, actual_player_id, turn_number, actual_card_id, quantity))
+        for card_id, quantity in bought.items():
+            if quantity > 0:
+                log_event('BUY', card_id, quantity)
 
         # 6. FIFTH: Explicitly log whatever remains untouched as CLEANUP
-        for card_name, remaining_qty in leftovers.items():
-            if auto_cleanup and remaining_qty > 0:
-                actual_card_id = resolve_card_id(cur, card_name)
-                cur.execute("""
-                    INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) 
-                    VALUES (%s, %s, %s, 'CLEANUP', %s, %s);
-                """, (game_id, actual_player_id, turn_number, actual_card_id, remaining_qty))
+        if auto_cleanup:
+            for card_id, quantity in leftovers.items():
+                if quantity > 0:
+                    log_event('CLEANUP', card_id, quantity)
 
         conn.commit()
-        return f"Successfully logged full Turn {turn_number} for {actual_player_id}."
+        warning = (" WARNING: no Treasures were listed, so Treasure plays were inferred from the "
+                   "cost of the buys and may be too low. Confirm with the user.") if inferred else ""
+        return f"Successfully logged full Turn {turn_number} for {actual_player_id}.{warning}"
         
     except Exception as e:
         conn.rollback()
@@ -303,8 +273,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
 
     Use for interleaved PLAY/DRAW sequences, treasures, BUY, TRASH, REVEAL and
     CLEANUP. No treasure or cleanup inference and no game-rule checking. Do not
-    also submit the same events through log_complete_turn. Requires the event-order
-    migration. Appends to existing events; cannot insert before earlier events.
+    also submit the same events through log_complete_turn. Appends to existing events; cannot insert before earlier events.
     Repeating a request inserts duplicates. Starting hands are logged separately.
     """
     if not events:
@@ -312,8 +281,6 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            if not has_recorded_order(cur):
-                raise ValueError("Apply migrations/001_game_event_order.sql before using ordered events.")
             # Serializes batches from this tool for the same game and turn.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"{game_id}:{turn_number}",))
             player_id = resolve_player_id(cur, player_identifier)
