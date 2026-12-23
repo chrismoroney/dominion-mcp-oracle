@@ -112,3 +112,19 @@ Card lookup ignores legacy rows whose IDs do not match the coded format and
 requires an explicit ID when a name matches multiple valid entries. Existing bad
 rows and references are not automatically deleted or repaired. Restart Claude
 Desktop after updating so it reloads the new tool schema. No migration is required.
+
+## Starting games with unrecognized players
+
+`start_smart_game` no longer registers unknown names automatically, because a typo
+or unlinked nickname created a duplicate player. If any name does not match a
+registered ID, alias or first name, nothing is written and the tool returns the
+registered players so the user can be asked. To add someone who really is new,
+list them in both arguments:
+
+```json
+{"player_names": ["Alice", "Zed"], "new_players": ["Zed"]}
+```
+
+Names in `new_players` that already match a registered player use that player, and
+listing the same person twice (for example by name and alias) is rejected. Restart
+Claude Desktop after updating so it reloads the tool schema. No migration is required.
