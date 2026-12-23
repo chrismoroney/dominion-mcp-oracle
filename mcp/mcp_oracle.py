@@ -336,29 +336,91 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
         conn.close()
 
 
+def find_registered_player(cur, identifier: str) -> str | None:
+    """Returns an existing player's ID matched by ID, alias or first name, else None."""
+    cur.execute("SELECT player_id FROM players WHERE LOWER(player_id) = LOWER(%s);", (identifier,))
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    player_id = resolve_player_id(cur, identifier)
+    # resolve_player_id echoes unrecognized input back, so confirm the player exists.
+    cur.execute("SELECT player_id FROM players WHERE player_id = %s;", (player_id,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 @mcp.tool()
-def start_smart_game(player_names: list[str], expansion_set: str = "Base", notes: str = "") -> str:
-    """Automatically starts a new game. Looks up players by alias or name, registers them if they don't exist."""
+def start_smart_game(player_names: list[str], expansion_set: str = "Base", notes: str = "",
+                     new_players: list[str] | None = None) -> str:
+    """Starts a new game for registered players, matched by alias, first name or ID.
+
+    If any name is not recognized, nothing is created and the known players are
+    returned. Ask the user whether each unrecognized name is a typo or nickname for
+    an existing player, or someone new. Only after the user confirms a person is
+    new, call again listing that name in both player_names and new_players. Never
+    fill in new_players without the user's confirmation.
+    """
+    conn = None
     try:
+        names = [name.strip() for name in player_names]
+        confirmed = {name.strip().casefold() for name in new_players or []}
+        if not all(names):
+            raise ValueError("Player names must not be blank.")
+        extra = confirmed - {name.casefold() for name in names}
+        if extra:
+            raise ValueError(f"new_players must also appear in player_names: {', '.join(sorted(extra))}.")
+
         conn = get_db_connection()
         with conn.cursor() as cur:
+            # Resolve the whole roster before writing anything.
+            roster = {}
+            to_register = []
+            unknown = []
+            for name in names:
+                player_id = find_registered_player(cur, name)
+                if player_id is None:
+                    if name.casefold() not in confirmed:
+                        unknown.append(name)
+                        continue
+                    player_id = f"P_{name.upper().replace(' ', '_')}"
+                    to_register.append((player_id, name))
+                if player_id in roster:
+                    raise ValueError(f"'{roster[player_id]}' and '{name}' are the same player ({player_id}).")
+                roster[player_id] = name
+
+            if unknown:
+                cur.execute("""
+                    SELECT p.player_id, p.first_name, STRING_AGG(a.alias, ', ' ORDER BY a.alias)
+                    FROM players p LEFT JOIN player_aliases a ON a.player_id = p.player_id
+                    GROUP BY p.player_id, p.first_name ORDER BY p.player_id;
+                """)
+                known = "\n".join(
+                    f"  - {first_name} ({player_id})" + (f", also known as: {aliases}" if aliases else "")
+                    for player_id, first_name, aliases in cur.fetchall())
+                conn.rollback()
+                return (f"No game started: unrecognized player(s): {', '.join(unknown)}.\n"
+                        f"Registered players:\n{known}\n"
+                        "Ask the user whether each is an existing player or someone new. Use the existing "
+                        "name, or list a confirmed new person in new_players.")
+
             cur.execute("SELECT game_id FROM games WHERE game_id LIKE 'G-%%' ORDER BY CAST(SUBSTRING(game_id FROM 3) AS INTEGER) DESC LIMIT 1;")
             row = cur.fetchone()
             new_game_id = f"G-{int(row[0].split('-')[1]) + 1}" if row else "G-100"
             cur.execute("INSERT INTO games (game_id, expansion_set, notes) VALUES (%s, %s, %s);", (new_game_id, expansion_set, notes))
-
-            for name in player_names:
-                player_id = resolve_player_id(cur, name)
-                if player_id == name:
-                    player_id = f"P_{name.upper().replace(' ', '_')}"
-                    cur.execute("INSERT INTO players (player_id, first_name) VALUES (%s, %s);", (player_id, name))
+            for player_id, name in to_register:
+                cur.execute("INSERT INTO players (player_id, first_name) VALUES (%s, %s);", (player_id, name))
+            for player_id in roster:
                 cur.execute("INSERT INTO gameplayers (game_id, player_id) VALUES (%s, %s);", (new_game_id, player_id))
         conn.commit()
-        return f"Successfully started game {new_game_id}."
+        registered = f" Registered new player(s): {', '.join(name for _, name in to_register)}." if to_register else ""
+        return f"Successfully started game {new_game_id}.{registered}"
     except Exception as e:
+        if conn is not None:
+            conn.rollback()
         return f"Error: {e}"
     finally:
-        if conn: conn.close()
+        if conn is not None:
+            conn.close()
 
 @mcp.tool()
 def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
