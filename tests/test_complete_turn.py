@@ -56,6 +56,7 @@ class CompleteTurnTests(unittest.TestCase):
         self.conn.cursor.return_value = self.cur
         for target in (patch.object(oracle, 'get_db_connection', return_value=self.conn),
                        patch.object(oracle, 'resolve_player_id', side_effect=lambda cur, name: name),
+                       patch.object(oracle, 'check_turn', side_effect=lambda cur, game, player, turn, correction: player),
                        patch.object(oracle, 'resolve_card_id', side_effect=resolve)):
             target.start()
             self.addCleanup(target.stop)
