@@ -84,12 +84,27 @@ objects in the exact reported sequence. For example: PLAY Smithy, DRAW Copper x3
 PLAY Copper x3, BUY Silver, CLEANUP Estate. Multiple draw events can describe the
 individual cards drawn. This tool does not infer treasures or cleanup or enforce
 Dominion rules. Log the starting hand separately. Do not send the same events via
-both this tool and `log_complete_turn`, and do not retry a successful write (no
-deduplication yet). Calls append; they do not backdate corrections into a sequence.
+both this tool and `log_complete_turn`. Calls append; they do not backdate corrections into a sequence.
 
 `log_complete_turn` groups Action plays before draws. Use the ordered tool
 when those actions interleave. Concurrent writes from other tools can interleave
 with batches; use one recording session/tool stream for a game's announcements.
+
+## Input checks
+
+The recording tools reject the following and write nothing:
+
+- action types outside `ACTION_TYPES` in `mcp/mcp_oracle.py` (a likely typo gets a
+  suggestion, e.g. "BYU" -> "Did you mean BUY?"). Add new types there if needed.
+- quantities below 1 (0 is allowed in `log_complete_turn` and `log_starting_hand`,
+  where it means none), and turn numbers below 1.
+- games that do not exist, and players who are not in the game.
+- events identical to the latest ones recorded for that turn, which are probably a
+  resend. If it really happened again, pass `repeat=True`.
+- new events or hands for a finished game. To correct one, pass `correction=True`.
+- results in `finish_game` that place a player below someone who scored less.
+
+These check input, not Dominion rules. Existing rows are not changed.
 
 ## Card catalog integrity
 

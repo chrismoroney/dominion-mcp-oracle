@@ -1,6 +1,7 @@
 from fastmcp import FastMCP
 import psycopg2
 from psycopg2.extras import DictCursor
+import difflib
 import os
 import re
 from pydantic import BaseModel, Field
@@ -52,6 +53,66 @@ def resolve_card_id(cur, card_identifier: str) -> str:
         raise ValueError(f"Card '{identifier}' is ambiguous; supply an explicit card ID.")
     return rows[0][0]
 
+ACTION_TYPES = ("PLAY", "DRAW", "BUY", "GAIN", "TRASH", "DISCARD", "REVEAL", "CLEANUP",
+                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "VP_TOKEN")
+
+def normalize_action(action_type: str) -> str:
+    """Returns the canonical action type, or raises with a suggestion for a likely typo."""
+    action = re.sub(r"[\s-]+", "_", action_type.strip().upper())
+    if action in ACTION_TYPES:
+        return action
+    close = difflib.get_close_matches(action, ACTION_TYPES, n=1, cutoff=0.5)
+    hint = f" Did you mean {close[0]}?" if close else ""
+    raise ValueError(f"Unknown action type '{action_type}'.{hint} Use one of: {', '.join(ACTION_TYPES)}.")
+
+def check_quantities(label: str, cards: dict[str, int], minimum: int = 0) -> None:
+    for card, quantity in cards.items():
+        if type(quantity) is not int or quantity < minimum:
+            raise ValueError(f"{label} quantity for '{card}' must be a whole number of at least {minimum}, got {quantity}.")
+
+def check_turn(cur, game_id: str, player_identifier: str, turn_number: int, correction: bool) -> str:
+    """Returns the player's ID if this turn can be recorded, otherwise raises.
+
+    Also serializes writes to the same game and turn until the transaction ends.
+    """
+    if turn_number < 1:
+        raise ValueError(f"Turn number must be 1 or higher, got {turn_number}.")
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"{game_id}:{turn_number}",))
+    cur.execute("""
+        SELECT g.winner_id, gp.player_id FROM games g
+        LEFT JOIN gameplayers gp ON gp.game_id = g.game_id
+        WHERE g.game_id = %s ORDER BY gp.player_id;
+    """, (game_id,))
+    rows = cur.fetchall()
+    if not rows:
+        raise ValueError(f"Game {game_id} was not found.")
+    player_id = resolve_player_id(cur, player_identifier)
+    roster = [row[1] for row in rows if row[1]]
+    if player_id not in roster:
+        raise ValueError(f"'{player_identifier}' is not a player in {game_id}. Players: {', '.join(roster) or 'none'}.")
+    if rows[0][0] and not correction:
+        raise ValueError(f"{game_id} is already finished. Check the game ID with the user; only if they "
+                         "are correcting this finished game, call again with correction=True.")
+    return player_id
+
+def insert_events(cur, game_id: str, player_id: str, turn_number: int,
+                  events: list[tuple[str, str, int]], repeat: bool) -> None:
+    """Inserts (action, card_id, quantity) events in order, refusing an immediate resend."""
+    if not repeat:
+        cur.execute("""
+            SELECT player_id, action_type, card_id, quantity FROM gameevents
+            WHERE game_id = %s AND turn_number = %s ORDER BY event_id DESC LIMIT %s;
+        """, (game_id, turn_number, len(events)))
+        latest = [tuple(row) for row in cur.fetchall()][::-1]
+        if latest == [(player_id, *event) for event in events]:
+            raise ValueError("The latest events recorded for this turn are identical, so this looks like a "
+                             "resend. If it really happened again, call again with repeat=True.")
+    for action, card_id, quantity in events:
+        cur.execute("""
+            INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity)
+            VALUES (%s, %s, %s, %s, %s, %s);
+        """, (game_id, player_id, turn_number, action, card_id, quantity))
+
 # ==========================================
 # READ TOOLS (Analytics)
 # ==========================================
@@ -79,7 +140,7 @@ def get_player_stats(player_identifier: str) -> str:
 
 class RecordedEvent(BaseModel):
     """A reported event, not a rules-validated move."""
-    action_type: str = Field(min_length=1)
+    action_type: str = Field(min_length=1, description=f"One of: {', '.join(ACTION_TYPES)}")
     card_identifier: str = Field(min_length=1)
     quantity: int = Field(gt=0)
 
@@ -144,7 +205,7 @@ def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, in
 def log_complete_turn(game_id: str, player_identifier: str, turn_number: int, 
                       starting_hand: dict[str, int], played_cards: dict[str, int], 
                       buys: dict[str, int], mid_turn_draws: list[str] = None,
-                      auto_cleanup: bool = True) -> str:
+                      auto_cleanup: bool = True, correction: bool = False) -> str:
     """
     Orchestrates logging an entire active turn sequence for a player.
     Logs starting hand, explicit plays, intermediate card DRAWS from actions, buys, 
@@ -159,13 +220,17 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
     Groups inserts: Action PLAYS -> DRAWs -> Treasure PLAYS -> BUYS -> CLEANUP.
     Set auto_cleanup=False for turns with trash/discard effects, then record actual
     CLEANUP and other events explicitly with log_game_event. This records reports;
-    it does not validate Dominion rules.
+    it does not validate Dominion rules. Finished games are refused unless the user is
+    correcting one, in which case set correction=True.
     """
     conn = get_db_connection()
     cur = conn.cursor()
     
     try:
-        actual_player_id = resolve_player_id(cur, player_identifier)
+        check_quantities("Starting hand", starting_hand)
+        check_quantities("Played", played_cards)
+        check_quantities("Buy", buys)
+        actual_player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
         
         # Key everything by card ID so names, casing and IDs can be mixed freely.
         def by_card_id(cards):
@@ -188,6 +253,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
 
         # 1. Log the starting hand state
         for card_id, quantity in hand.items():
+            if quantity == 0:
+                continue
             cur.execute("""
                 INSERT INTO turnstartinghands (game_id, player_id, turn_number, card_id, quantity) 
                 VALUES (%s, %s, %s, %s, %s);
@@ -246,19 +313,27 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
         conn.close()
 
 @mcp.tool()
-def log_game_event(game_id: str, player_identifier: str, turn_number: int, action_type: str, card_identifier: str, quantity: int) -> str:
-    """Logs an individual discrete game action (e.g. out-of-turn DISCARD events)."""
+def log_game_event(game_id: str, player_identifier: str, turn_number: int, action_type: str,
+                   card_identifier: str, quantity: int, repeat: bool = False,
+                   correction: bool = False) -> str:
+    """Logs an individual discrete game action (e.g. out-of-turn DISCARD events).
+
+    action_type is one of PLAY, DRAW, BUY, GAIN, TRASH, DISCARD, REVEAL, CLEANUP,
+    TOPDECK, SET_ASIDE, RETURN, PASS (a card to another player) or VP_TOKEN (quantity is
+    the tokens, card is the source). An event identical to the one just recorded is
+    refused as a likely resend; set repeat=True only if it really happened again.
+    Finished games are refused; set correction=True only if the user is correcting one.
+    """
     conn = get_db_connection()
     cur = conn.cursor()
-    actual_player_id = resolve_player_id(cur, player_identifier)
     try:
-        actual_card_id = resolve_card_id(cur, card_identifier)
-        normalized_action = action_type.strip().upper()
-        
-        cur.execute("INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity) VALUES (%s, %s, %s, %s, %s, %s);", 
-                    (game_id, actual_player_id, turn_number, normalized_action, actual_card_id, quantity))
+        action = normalize_action(action_type)
+        check_quantities("Event", {card_identifier: quantity}, minimum=1)
+        player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
+        card_id = resolve_card_id(cur, card_identifier)
+        insert_events(cur, game_id, player_id, turn_number, [(action, card_id, quantity)], repeat)
         conn.commit()
-        return f"Successfully logged {normalized_action} for {actual_player_id}."
+        return f"Successfully logged {action} for {player_id}."
     except Exception as e:
         conn.rollback()
         return f"Failed to log event: {e}"
@@ -268,32 +343,27 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
 
 @mcp.tool()
 def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
-                       events: list[RecordedEvent]) -> str:
+                       events: list[RecordedEvent], repeat: bool = False,
+                       correction: bool = False) -> str:
     """Appends reported events in exactly the supplied order, atomically.
 
     Use for interleaved PLAY/DRAW sequences, treasures, BUY, TRASH, REVEAL and
     CLEANUP. No treasure or cleanup inference and no game-rule checking. Do not
     also submit the same events through log_complete_turn. Appends to existing events; cannot insert before earlier events.
-    Repeating a request inserts duplicates. Starting hands are logged separately.
+    A batch identical to the turn's latest events is refused as a likely resend; set
+    repeat=True only if it really happened again. Finished games are refused; set
+    correction=True only if the user is correcting one. Starting hands are logged separately.
     """
     if not events:
         return "No events supplied; nothing recorded."
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            # Serializes batches from this tool for the same game and turn.
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"{game_id}:{turn_number}",))
-            player_id = resolve_player_id(cur, player_identifier)
-            for event in events:
-                card_id = resolve_card_id(cur, event.card_identifier)
-                action = event.action_type.strip().upper()
-                if not action:
-                    raise ValueError("Action type must not be blank.")
-                cur.execute("""
-                    INSERT INTO gameevents
-                        (game_id, player_id, turn_number, action_type, card_id, quantity)
-                    VALUES (%s, %s, %s, %s, %s, %s);
-                """, (game_id, player_id, turn_number, action, card_id, event.quantity))
+            actions = [normalize_action(event.action_type) for event in events]
+            player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
+            prepared = [(action, resolve_card_id(cur, event.card_identifier), event.quantity)
+                        for action, event in zip(actions, events)]
+            insert_events(cur, game_id, player_id, turn_number, prepared, repeat)
         conn.commit()
         return f"Recorded {len(events)} ordered events for {player_id} in {game_id}, Turn {turn_number}."
     except Exception as e:
@@ -406,18 +476,28 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
         if conn: conn.close()
 
 @mcp.tool()
-def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, hand: dict) -> str:
-    """Logs the hand using the card resolver for every card in the dict."""
+def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, hand: dict[str, int],
+                      correction: bool = False) -> str:
+    """Logs the hand using the card resolver for every card in the dict.
+
+    Finished games are refused; set correction=True only if the user is correcting one.
+    """
+    conn = get_db_connection()
     try:
-        conn = get_db_connection()
+        check_quantities("Starting hand", hand)
         with conn.cursor() as cur:
-            actual_player_id = resolve_player_id(cur, player_identifier)
+            player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
             for card_name, quantity in hand.items():
-                actual_card_id = resolve_card_id(cur, card_name)
-                cur.execute("INSERT INTO turnstartinghands (game_id, player_id, turn_number, card_id, quantity) VALUES (%s, %s, %s, %s, %s);", 
-                            (game_id, actual_player_id, turn_number, actual_card_id, quantity))
+                card_id = resolve_card_id(cur, card_name)
+                if quantity == 0:
+                    continue
+                cur.execute("INSERT INTO turnstartinghands (game_id, player_id, turn_number, card_id, quantity) VALUES (%s, %s, %s, %s, %s);",
+                            (game_id, player_id, turn_number, card_id, quantity))
         conn.commit()
-        return f"Successfully logged starting hand for {actual_player_id}."
+        return f"Successfully logged starting hand for {player_id}."
+    except Exception as e:
+        conn.rollback()
+        return f"Failed to log starting hand: {e}"
     finally:
         conn.close()
 
@@ -529,7 +609,8 @@ def finish_game(game_id: str, winner_identifier: str,
     """Records reported final scores, placements and a single winner atomically.
 
     Supply every registered player in both dictionaries, using names, aliases or
-    IDs as keys. Does not calculate scores or judge legality. Requires one player
+    IDs as keys. Does not calculate scores, but rejects placements that contradict
+    them; equal scores may have different placements (tiebreak). Requires one player
     in first place because games.winner_id stores a single winner. Can be called
     again with complete corrected results; identical calls do not add rows.
     """
@@ -558,6 +639,11 @@ def finish_game(game_id: str, winner_identifier: str,
             winner_id = resolve_player_id(cur, winner_identifier)
             if {pid for pid, rank in ranks.items() if rank == 1} != {winner_id}:
                 raise ValueError("Reported winner must be the only player with placement 1; tied winners are not supported.")
+            by_rank = sorted(roster, key=lambda player_id: (ranks[player_id], -scores[player_id]))
+            for better, worse in zip(by_rank, by_rank[1:]):
+                if scores[better] < scores[worse]:
+                    raise ValueError(f"{worse} ({scores[worse]} VP) is placed below {better} ({scores[better]} VP) "
+                                     "despite scoring more. Check the scores and placements with the user.")
             for player_id in sorted(roster):
                 cur.execute("""
                     UPDATE gameplayers SET score = %s, placement = %s
