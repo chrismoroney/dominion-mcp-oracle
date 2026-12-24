@@ -34,11 +34,10 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
   card_identifier, quantity)` removes exactly one matching event. Inspect the turn
   first. Zero or multiple matches leave the database unchanged. Removal is permanent;
   this does not provide an audit trail or update the starting-hand snapshot.
-- `finish_game(game_id, winner_identifier, final_scores, placements)` records the
-  reported outcome. Both dictionaries must contain every participant, keyed by name,
-  alias or ID. Placements are supplied, never inferred from scores. A single reported
-  winner is supported; tied winners require a future schema/tool extension. Repeating
-  the same call updates existing records rather than creating duplicates.
+- `finish_game(game_id, winner_identifier, final_scores, placements, turns_taken,
+  final_decks)` records the reported outcome. Scores and placements must cover every
+  participant, keyed by name, alias or ID. Repeating the same call updates existing
+  records rather than creating duplicates. See "Turns, ties and final decks".
 - `add_game_note(game_id, note)` appends context without replacing previous notes.
 - `get_game_notes(game_id)` retrieves that context. Notes can identify simulated
   turns, but do not exclude them from statistics.
@@ -106,12 +105,48 @@ The recording tools reject the following and write nothing:
 
 These check input, not Dominion rules. Existing rows are not changed.
 
+## Turns, ties and final decks
+
+These need `migrations/001_turn_context_and_results.sql`. Apply it before restarting
+Claude Desktop with the updated server (the previous server also works with it applied).
+Run this from the project root. It uses the database in `.env` and ignores any
+`DATABASE_URL` set in your shell:
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/001_turn_context_and_results.sql
+```
+
+- **Whose turn:** `player_id` is who an event happened to and `active_player_id` is whose
+  turn it was. For a Curse from Dad's Witch, log a GAIN for Chris with
+  `active_player="Dad"`. Omitted, it is the player's own turn. NULL in the database means
+  the row predates the migration.
+- **Extra turns:** keep the same `turn_number` and set `extra_turn=1` (2 for a second one).
+- **Seat order:** `start_smart_game` saves the order of `player_names`; list who goes
+  first first.
+- **Ties:** on equal scores, fewer turns places higher (extra turns do not count), and
+  equal turns share the placement. For a shared win, give each winner placement 1 and
+  pass `winner_identifier=null`; `games.winner_id` is then NULL, so use
+  `gameplayers.placement = 1` to find winners. Turns are counted from the log. Pass
+  `turns_taken` if the log is incomplete. Players with no recorded turns are not checked.
+- **Final decks:** `finaldeckcomposition` stores only decks passed in `final_decks`. If
+  one is missing, `finish_game` returns a deck calculated from the log for the user to
+  confirm. It assumes a start of 7 Copper and 3 Estates.
+
+The database also rejects events with an unknown card ID, a missing game, player, turn
+or action, a turn below 1 or a negative quantity. These catch broken rows, not illegal
+moves.
+
+## Deleting games
+
+`clear_db.py` deletes only the games you name (`python clear_db.py G-300 G-400`), or all
+of them with `--all`. It lists them and asks you to type a confirmation first.
+
 ## Card catalog integrity
 
 `register_cards` now requires an explicit ID-to-name mapping, for example:
 
 ```json
-{"cards": {"B027": "Copper"}, "expansion_set": "Base"}
+{"cards": {"B027": "Copper"}, "expansion_set": "Base 2E"}
 ```
 
 The old `card_names` argument is no longer accepted. Never invent IDs to satisfy

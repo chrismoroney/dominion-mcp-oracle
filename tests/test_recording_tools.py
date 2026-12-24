@@ -100,10 +100,14 @@ class RecordingTests(unittest.TestCase):
         self.conn.commit.assert_called_once()
 
     def test_turn_log_orders_by_sequence(self):
-        self.cur.fetchall.return_value = [dict(player_id='Chris', action_type='PLAY', card_id='Smithy', quantity=1)]
+        self.cur.fetchall.return_value = [
+            dict(player_id='Chris', active_player_id=active, extra_turn=0, action_type='PLAY', card_id='Smithy', quantity=1)
+            for active in (None, 'Dad')]
         result = call('get_turn_log', 'G-test', 3)
         self.assertIn('ORDER BY event_id', self.cur.execute.call_args.args[0])
         self.assertIn('PLAY: 1x Smithy', result)
+        self.assertIn('Player Chris, Turn 3:', result)
+        self.assertIn("Player Chris, Turn 3 (Dad's turn):", result)
 
     def logged_actions(self):
         return [c.args[1][3] for c in self.cur.execute.call_args_list

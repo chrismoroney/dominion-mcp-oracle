@@ -70,6 +70,7 @@ class StartGameTests(unittest.TestCase):
                 self.cur.inserts.clear()
                 self.assertIn('started game G-524', call('start_smart_game', ['Alice', second]))
                 self.assertEqual(self.roster(), ['P001', 'P002'])
+                self.assertEqual([p[2] for table, p in self.cur.inserts if table == 'gameplayers'], [1, 2])
                 self.assertEqual(self.created(), [])
 
     def test_unknown_name_writes_nothing_and_lists_players(self):

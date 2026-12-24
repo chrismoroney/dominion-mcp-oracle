@@ -10,14 +10,14 @@ def generate_dominion_sql():
     C_PROVINCE = "B032"
 
     K_VILLAGE = "B024"
-    K_SMITHY = "B022"
+    K_SMITHY = "B021"
     K_MILITIA = "B014"
     K_MARKET = "B012"
     K_CELLAR = "B004"
     K_WITCH = "B025"
-    K_FESTIVAL = "B009"
+    K_FESTIVAL = "B007"
     K_LABORATORY = "B010"
-    K_MOAT = "B015"
+    K_MOAT = "B016"
     K_WORKSHOP = "B026"
 
     cards_db = {
@@ -106,7 +106,7 @@ def generate_dominion_sql():
                 c = action_cards[0]
                 p["hand"].remove(c)
                 played_cards.append(c)
-                events.append((p["pid"], turn, "PLAY", c, 1))
+                events.append((p["pid"], turn, "PLAY", c, 1, p["pid"]))
                 
                 actions_available -= 1
                 actions_available += cards_db[c].get("actions", 0)
@@ -118,7 +118,7 @@ def generate_dominion_sql():
                     dc_counts = {}
                     for dc in drawn_cards: dc_counts[dc] = dc_counts.get(dc, 0) + 1
                     for dc, qty in dc_counts.items():
-                        events.append((p["pid"], turn, "DRAW", dc, qty))
+                        events.append((p["pid"], turn, "DRAW", dc, qty, p["pid"]))
                         
                 if c == K_MILITIA:
                     for op in players:
@@ -131,7 +131,7 @@ def generate_dominion_sql():
                                 else: drop = op["hand"][0]
                                 op["hand"].remove(drop)
                                 op["discard"].append(drop)
-                                events.append((op["pid"], turn, "DISCARD", drop, 1))
+                                events.append((op["pid"], turn, "DISCARD", drop, 1, p["pid"]))
                                 
             # 3. TREASURE PHASE
             treasures = [c for c in p["hand"] if cards_db[c]["type"] == "Treasure"]
@@ -141,7 +141,7 @@ def generate_dominion_sql():
                 played_cards.append(t_card)
                 t_counts[t_card] = t_counts.get(t_card, 0) + 1
             for t_card, qty in t_counts.items():
-                events.append((p["pid"], turn, "PLAY", t_card, qty))
+                events.append((p["pid"], turn, "PLAY", t_card, qty, p["pid"]))
                 
             money = sum(cards_db[tc]["val"] * qty for tc, qty in t_counts.items()) + action_money
             
@@ -160,16 +160,14 @@ def generate_dominion_sql():
             if buy:
                 supply[buy] -= 1
                 p["discard"].append(buy)
-                events.append((p["pid"], turn, "BUY", buy, 1))
-            else:
-                events.append((p["pid"], turn, "PASS", "NULL", 0))
+                events.append((p["pid"], turn, "BUY", buy, 1, p["pid"]))
                 
             # 5. CLEANUP PHASE
             cleanup_counts = {}
             for c in p["hand"]:
                 cleanup_counts[c] = cleanup_counts.get(c, 0) + 1
             for c, qty in cleanup_counts.items():
-                events.append((p["pid"], turn, "CLEANUP", c, qty))
+                events.append((p["pid"], turn, "CLEANUP", c, qty, p["pid"]))
                 
             p["discard"].extend(p["hand"] + played_cards)
             p["hand"] = []
@@ -187,6 +185,7 @@ def generate_dominion_sql():
 
     # Calculate final scores
     scores = []
+    seats = {p["pid"]: seat for seat, p in enumerate(players, start=1)}
     for p in players:
         all_c = p["deck"] + p["discard"] + p["hand"]
         vp = sum(cards_db.get(c, {}).get("vp", 0) for c in all_c)
@@ -194,9 +193,9 @@ def generate_dominion_sql():
     
     scores.sort(key=lambda x: x[1], reverse=True)
     
-    sql += "INSERT INTO GamePlayers (game_id, player_id, placement, score) VALUES\n"
+    sql += "INSERT INTO GamePlayers (game_id, player_id, placement, score, seat_order) VALUES\n"
     for i, (pid, vp) in enumerate(scores):
-        sql += f"('G-300', '{pid}', {i+1}, {vp}){',' if i < 3 else ';'}\n"
+        sql += f"('G-300', '{pid}', {i+1}, {vp}, {seats[pid]}){',' if i < 3 else ';'}\n"
     sql += "\n"
 
     sql += "INSERT INTO GameKingdomCards (game_id, card_id) VALUES\n"
@@ -217,14 +216,11 @@ def generate_dominion_sql():
     sql += "-- ====================================================================\n"
     sql += "-- 3. GAME EVENTS (PLAY -> DRAW -> BUY -> CLEANUP/DISCARD)\n"
     sql += "-- ====================================================================\n"
-    sql += "INSERT INTO GameEvents (game_id, player_id, turn_number, action_type, card_id, quantity) VALUES\n"
+    sql += "INSERT INTO GameEvents (game_id, player_id, turn_number, action_type, card_id, quantity, active_player_id) VALUES\n"
     ev_vals = []
-    for t in range(1, turn):
-        for p in ["P001", "P002", "P003", "P004"]:
-            for e in events:
-                if e[1] == t and e[0] == p:
-                    c_id = f"'{e[3]}'" if e[3] != 'NULL' else 'NULL'
-                    ev_vals.append(f"('G-300', '{e[0]}', {e[1]}, '{e[2]}', {c_id}, {e[4]})")
+    for e in events:
+        if e[1] < turn:
+            ev_vals.append(f"('G-300', '{e[0]}', {e[1]}, '{e[2]}', '{e[3]}', {e[4]}, '{e[5]}')")
     sql += ",\n".join(ev_vals) + ";\n\n"
 
     sql += "-- ====================================================================\n"
