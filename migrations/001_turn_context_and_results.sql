@@ -1,6 +1,7 @@
 -- Records whose turn it was, seat order, extra turns and tiebreak turn counts, and adds
--- basic integrity rules. Run once, before restarting the updated MCP server:
---   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_turn_context_and_results.sql
+-- basic integrity rules. Run once, from the project root, before restarting the updated MCP
+-- server. This uses the database in .env and ignores any DATABASE_URL set in your shell:
+--   DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/001_turn_context_and_results.sql
 -- Everything runs in one transaction: if any step fails, nothing changes.
 BEGIN;
 
@@ -18,7 +19,7 @@ ALTER TABLE turnstartinghands
     DROP CONSTRAINT turnstartinghands_pkey,
     ADD PRIMARY KEY (game_id, player_id, turn_number, extra_turn, card_id);
 
--- turns_taken is only filled when reported, normally to settle a tie.
+-- turns_taken excludes extra turns. It is only filled when reported, normally to settle a tie.
 ALTER TABLE gameplayers
     ADD COLUMN seat_order INTEGER CHECK (seat_order >= 1),
     ADD COLUMN turns_taken INTEGER CHECK (turns_taken >= 0),

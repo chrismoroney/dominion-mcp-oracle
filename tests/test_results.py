@@ -80,6 +80,11 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(self.cur.game, (None, 30))
         self.assert_rejected(self.finish('Alice', (30, 30), (1, 2), turns), 'share the same placement')
 
+    def test_extra_turns_are_left_out_of_the_count(self):
+        cur = MagicMock()
+        oracle.count_recorded_turns(cur, 'G-1')
+        self.assertEqual(cur.execute.call_args.args[0].count('extra_turn = 0'), 2)
+
     def test_reported_turns_override_the_log(self):
         self.assertIn('winner Alice', self.finish('Alice', (30, 30), (1, 2), {'Alice': 12, 'Bob': 12},
                                                   turns_taken={'Alice': 11, 'Bob': 12}))

@@ -648,13 +648,14 @@ def remove_game_event(game_id: str, player_identifier: str, turn_number: int,
 
 
 def count_recorded_turns(cur, game_id: str) -> dict[str, int]:
-    """Counts each player's recorded turns, extra turns included."""
+    """Counts each player's recorded turns, leaving out extra turns."""
     cur.execute("""
         SELECT player_id, COUNT(*) FROM (
-            SELECT player_id, turn_number, extra_turn FROM turnstartinghands WHERE game_id = %s
+            SELECT player_id, turn_number FROM turnstartinghands
+            WHERE game_id = %s AND extra_turn = 0
             UNION
-            SELECT active_player_id, turn_number, extra_turn FROM gameevents
-            WHERE game_id = %s AND active_player_id IS NOT NULL
+            SELECT active_player_id, turn_number FROM gameevents
+            WHERE game_id = %s AND extra_turn = 0 AND active_player_id IS NOT NULL
         ) turns GROUP BY player_id;
     """, (game_id, game_id))
     return {row[0]: row[1] for row in cur.fetchall()}
@@ -712,10 +713,10 @@ def finish_game(game_id: str, winner_identifier: str | None,
 
     Supply every registered player in final_scores and placements, using names, aliases
     or IDs as keys. Does not calculate scores, but rejects placements that contradict
-    them. On equal scores, the player with fewer total turns places higher; with equal
-    turns they share the placement. For a shared win, give each winner placement 1 and
-    set winner_identifier to null. Turns are counted from the log; supply turns_taken for
-    every player if the log is incomplete.
+    them. On equal scores, the player with fewer turns places higher; with equal
+    turns they share the placement. Extra turns (e.g. from Outpost) do not count. For a shared win, give each winner placement 1 and
+    set winner_identifier to null. Turns are counted from the log; supply turns_taken,
+    without extra turns, for every player if the log is incomplete.
 
     final_decks maps players to their final cards, e.g. {"Chris": {"Copper": 7}}. While a
     player has none saved, the result lists a deck calculated from the log, which is NOT

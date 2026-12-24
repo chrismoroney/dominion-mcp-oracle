@@ -108,10 +108,12 @@ These check input, not Dominion rules. Existing rows are not changed.
 ## Turns, ties and final decks
 
 These need `migrations/001_turn_context_and_results.sql`. Apply it before restarting
-Claude Desktop with the updated server (the previous server also works with it applied):
+Claude Desktop with the updated server (the previous server also works with it applied).
+Run this from the project root. It uses the database in `.env` and ignores any
+`DATABASE_URL` set in your shell:
 
 ```bash
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_turn_context_and_results.sql
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/001_turn_context_and_results.sql
 ```
 
 - **Whose turn:** `player_id` is who an event happened to and `active_player_id` is whose
@@ -121,7 +123,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_turn_context_and_resul
 - **Extra turns:** keep the same `turn_number` and set `extra_turn=1` (2 for a second one).
 - **Seat order:** `start_smart_game` saves the order of `player_names`; list who goes
   first first.
-- **Ties:** on equal scores, fewer total turns (extra turns included) places higher, and
+- **Ties:** on equal scores, fewer turns places higher (extra turns do not count), and
   equal turns share the placement. For a shared win, give each winner placement 1 and
   pass `winner_identifier=null`; `games.winner_id` is then NULL, so use
   `gameplayers.placement = 1` to find winners. Turns are counted from the log. Pass
