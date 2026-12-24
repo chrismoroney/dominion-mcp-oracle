@@ -6,7 +6,7 @@ from test_recording_tools import oracle, call
 
 class FakeCursor:
     def __init__(self):
-        self.winner, self.roster, self.events, self.hands, self.rows = None, ['Alice', 'Bob'], [], [], []
+        self.winning_score, self.roster, self.events, self.hands, self.rows = None, ['Alice', 'Bob'], [], [], []
 
     def __enter__(self):
         return self
@@ -24,9 +24,9 @@ class FakeCursor:
         elif sql.startswith('INSERT INTO turnstartinghands'):
             self.hands.append(tuple(params))
         elif 'FROM games g' in sql:
-            self.rows = [(self.winner, p) for p in self.roster] if params[0] == 'G-1' else []
+            self.rows = [(self.winning_score, p) for p in self.roster] if params[0] == 'G-1' else []
         elif 'ORDER BY event_id DESC' in sql:
-            turn = [(p, a, c, q) for g, p, t, a, c, q in self.events if (g, t) == params[:2]]
+            turn = [(p, a, c, q, *context) for g, p, t, a, c, q, *context in self.events if (g, t) == params[:2]]
             self.rows = turn[::-1][:params[2]]
         elif 'pg_advisory_xact_lock' in sql or 'is_treasure' in sql:
             self.rows = []
@@ -105,14 +105,33 @@ class InputValidationTests(unittest.TestCase):
     def test_resent_single_event_is_refused_but_similar_ones_are_not(self):
         self.log()
         self.assertIn('repeat=True', self.log())
-        for kwargs in ({'player': 'Bob'}, {'turn': 2}, {'card': 'Gold'}, {'quantity': 2}, {}):
+        for kwargs in ({'player': 'Bob'}, {'turn': 2}, {'card': 'Gold'}, {'quantity': 2},
+                       {'extra_turn': 1}, {'active_player': 'Bob'}, {}):
             self.assertIn('Successfully', self.log(**kwargs))
 
     def test_identical_events_within_one_batch_are_allowed(self):
         self.assertIn('Recorded 3', call('log_ordered_events', 'G-1', 'Alice', 1, [event()] * 3))
 
+    def test_event_on_another_players_turn(self):
+        self.assertIn("Turn 1 (extra turn 1, Bob's turn)",
+                      self.log(action='GAIN', card='Curse', active_player='Bob', extra_turn=1))
+        self.assertEqual(self.cur.events, [('G-1', 'Alice', 1, 'GAIN', 'Curse', 1, 'Bob', 1)])
+        self.assertIn("Bob's turn", call('log_ordered_events', 'G-1', 'Alice', 1, [event('DISCARD')],
+                                         active_player='Bob'))
+        self.assertEqual(self.cur.events[-1][6:], ('Bob', 0))
+
+    def test_active_player_defaults_to_the_player(self):
+        self.log()
+        self.assertEqual(self.cur.events[0][6:], ('Alice', 0))
+
+    def test_bad_active_player_or_extra_turn_is_rejected(self):
+        self.assert_rejected(self.log(active_player='Chris'), 'not a player')
+        self.assert_rejected(self.log(extra_turn=-1), 'extra_turn must be')
+        self.assert_rejected(call('log_starting_hand', 'G-1', 'Alice', 1, {'Copper': 5}, extra_turn=-1),
+                             'extra_turn must be')
+
     def test_finished_game_needs_correction(self):
-        self.cur.winner = 'Bob'
+        self.cur.winning_score = 0
         self.assert_rejected(self.log(), 'already finished')
         self.assert_rejected(call('log_starting_hand', 'G-1', 'Alice', 1, {'Copper': 5}), 'already finished')
         self.assertIn('Successfully', self.log(correction=True))
@@ -124,6 +143,7 @@ class FinishConsistencyTests(unittest.TestCase):
         cur = conn.cursor.return_value.__enter__.return_value
         cur.fetchall.return_value = [(name,) for name in scores]
         with patch.object(oracle, 'get_db_connection', return_value=conn), \
+                patch.object(oracle, 'count_recorded_turns', return_value={}), \
                 patch.object(oracle, 'resolve_player_id', side_effect=lambda cur, name: name):
             return call('finish_game', 'G-1', winner, scores, ranks), conn
 
