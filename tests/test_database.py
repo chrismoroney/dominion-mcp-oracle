@@ -196,6 +196,42 @@ class DatabaseTests(unittest.TestCase):
                          ['NON_SUPPLY', 'SUPPLY', 'DISCARD'])
         self.assertIn('- P001: 7 Copper, 3 Estate, 1 Sword', self.finish())
 
+    def masquerade(self, passes, player='Alice', turn=1, **kwargs):
+        return call('log_masquerade', 'G-1', player, turn, passes, **kwargs)
+
+    def test_masquerade_moves_cards_to_the_left(self):
+        self.add_cards('Masquerade')
+        self.run_sql("INSERT INTO players (player_id, first_name) VALUES ('P003', 'Cat')")
+        self.run_sql("INSERT INTO gameplayers (game_id, player_id, seat_order) VALUES ('G-1', 'P003', 3)")
+        passes = {'Cat': 'Silver', 'Alice': 'Estate', 'Bob': 'Copper'}  # the order given does not matter
+        self.event('Cat', 'GAIN', 'Silver')
+        self.assertIn('P001 passed Estate to P002, P002 passed Copper to P003, P003 passed Silver to P001',
+                      self.masquerade(passes, 'Bob', turn=2))
+        self.assertEqual(self.events()[1:], [(player, 'P002', 2, 0, action, card, 1) for player, action, card in (
+            ('P001', 'PASS', 'B030'), ('P002', 'PASS', 'B027'), ('P003', 'PASS', 'B028'),
+            ('P002', 'RECEIVE', 'B030'), ('P003', 'RECEIVE', 'B027'), ('P001', 'RECEIVE', 'B028'))])
+        self.assertIn('resend', self.masquerade(passes, 'Bob', turn=2))
+        self.assertIn('RECEIVE: 1x Silver (to hand, because of Masquerade)', call('get_turn_log', 'G-1', 2))
+        # Bob has no cards in hand, so Alice passes to Cat.
+        self.assertIn('P001 passed Copper to P003, P003 passed Curse to P001',
+                      self.masquerade({'Alice': 'Copper', 'Bob': None, 'Cat': 'Curse'}, turn=3))
+        self.event('Cat', 'GAIN', 'Curse', turn=1)
+        result = call('finish_game', 'G-1', 'Bob', {'Alice': 1, 'Bob': 4, 'Cat': 3}, {'Alice': 3, 'Bob': 1, 'Cat': 2})
+        for deck in ('P001: 6 Copper, 1 Silver, 2 Estate, 1 Curse', 'P002: 6 Copper, 4 Estate', 'P003: 9 Copper, 3 Estate'):
+            self.assertIn(deck, result)
+        self.assertNotIn('WARNING', result)
+
+    def test_masquerade_refuses_incomplete_passes(self):
+        self.add_cards('Masquerade')
+        for passes, message in (({'Alice': 'Estate'}, 'Say what every player passed'),
+                                ({'Alice': 'Estate', 'Bob': 'Estat'}, 'no registered coded ID'),
+                                ({'Alice': 'Estate', 'Bob': None}, 'Nothing recorded'),
+                                ({'Alice': 'Estate', 'P001': 'Copper', 'Bob': 'Copper'}, 'Multiple identifiers')):
+            self.assertIn(message, self.masquerade(passes))
+        self.run_sql('UPDATE gameplayers SET seat_order = NULL')
+        self.assertIn('no recorded seating order', self.masquerade({'Alice': 'Estate', 'Bob': 'Copper'}))
+        self.assertEqual(self.events(), [])
+
     def test_card_effects(self):
         self.assertIn('No events with a recorded cause', call('get_card_effects', 'Alice'))
         self.event('Bob', 'GAIN', 'Curse', active_player='Alice', from_zone='SUPPLY', cause='Witch')

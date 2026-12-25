@@ -91,7 +91,7 @@ def resolve_card_id(cur, card_identifier: str) -> str:
     return rows[0][0]
 
 ACTION_TYPES = ("PLAY", "DRAW", "BUY", "GAIN", "TRASH", "DISCARD", "REVEAL", "CLEANUP",
-                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "VP_TOKEN")
+                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "RECEIVE", "VP_TOKEN")
 
 def normalize_action(action_type: str) -> str:
     """Returns the canonical action type, or raises with a suggestion for a likely typo."""
@@ -188,10 +188,14 @@ def check_extra_turn(extra_turn: int) -> None:
 def insert_events(cur, game_id: str, player_id: str, turn_number: int,
                   events: list[tuple[str, str, int, str | None, str | None, str | None]], repeat: bool,
                   active_player_id: str, extra_turn: int) -> None:
-    """Inserts (action, card_id, quantity, from_zone, cause_card_id, to_zone) events in order.
+    """Inserts one player's (action, card_id, quantity, from_zone, cause_card_id, to_zone) events in order."""
+    insert_player_events(cur, game_id, turn_number, [(player_id, *event) for event in events], repeat,
+                         active_player_id, extra_turn)
 
-    Refuses an immediate resend.
-    """
+def insert_player_events(cur, game_id: str, turn_number: int,
+                         events: list[tuple[str, str, str, int, str | None, str | None, str | None]], repeat: bool,
+                         active_player_id: str, extra_turn: int) -> None:
+    """Inserts events that each start with the player they happened to. Refuses an immediate resend."""
     if not repeat:
         cur.execute("""
             SELECT player_id, action_type, card_id, quantity, from_zone, cause_card_id, to_zone,
@@ -200,10 +204,10 @@ def insert_events(cur, game_id: str, player_id: str, turn_number: int,
             WHERE game_id = %s AND turn_number = %s ORDER BY event_id DESC LIMIT %s;
         """, (game_id, turn_number, len(events)))
         latest = [tuple(row) for row in cur.fetchall()][::-1]
-        if latest == [(player_id, *event, active_player_id, extra_turn) for event in events]:
+        if latest == [(*event, active_player_id, extra_turn) for event in events]:
             raise ValueError("The latest events recorded for this turn are identical, so this looks like a "
                              "resend. If it really happened again, call again with repeat=True.")
-    for action, card_id, quantity, from_zone, cause_card_id, to_zone in events:
+    for player_id, action, card_id, quantity, from_zone, cause_card_id, to_zone in events:
         cur.execute("""
             INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity,
                                     active_player_id, extra_turn, from_zone, cause_card_id, to_zone)
@@ -419,6 +423,9 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     unfinished games, split by whether they happened to the player or to opponents. Set
     cause to one card's name to see only that card. The cause is optional when recording,
     so these are minimum counts: say so, and never treat a missing cause as "it never happened".
+    For Masquerade, each passed card is counted twice: as PASS for the giver and RECEIVE for the
+    player who got it. Opponents also pass to each other, so an opponent's RECEIVE is not always
+    a card this player gave away; get_turn_log shows who passed what.
     """
     def analyze(cur, player_id):
         cause_id = resolve_card_id(cur, cause) if cause else None
@@ -663,7 +670,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     """Logs an individual discrete game action (e.g. out-of-turn DISCARD events).
 
     action_type is one of PLAY, DRAW, BUY, GAIN, TRASH, DISCARD, REVEAL, CLEANUP,
-    TOPDECK, SET_ASIDE, RETURN, PASS (a card to another player) or VP_TOKEN (quantity is
+    TOPDECK, SET_ASIDE, RETURN, PASS and RECEIVE (use log_masquerade for these) or VP_TOKEN (quantity is
     the tokens, card is the source). An event identical to the one just recorded is
     refused as a likely resend; set repeat=True only if it really happened again.
     Finished games are refused; set correction=True only if the user is correcting one.
@@ -757,6 +764,71 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     except Exception as e:
         conn.rollback()
         return f"Failed to log ordered events: {e}"
+    finally:
+        conn.close()
+
+
+def match_passes(seating: list[str], passes: dict[str, str | None]) -> list[tuple[str, str, str]]:
+    """Returns (passer, recipient, card) for each pass to the next player who has cards in hand."""
+    passers = [player_id for player_id in seating if passes[player_id] is not None]
+    if len(passers) < 2:
+        return []  # The only player with cards has nobody to pass to.
+    return [(player_id, passers[(place + 1) % len(passers)], passes[player_id]) for place, player_id in enumerate(passers)]
+
+
+@mcp.tool()
+def log_masquerade(game_id: str, active_player: str, turn_number: int, passes: dict[str, str | None],
+                   repeat: bool = False, correction: bool = False, extra_turn: int = 0) -> str:
+    """Records the passing step of Masquerade: everyone passes a card to their left at once.
+
+    active_player is who played Masquerade. passes gives the card each player passed, for
+    every player in the game, e.g. {"Chris": "Estate", "Mom": "Curse", "Dad": null}. Use null only
+    for a player with no cards in hand; they are skipped, and neither pass nor receive. If a
+    passed card is unknown, ask. Who receives each card is worked out from the seating order.
+
+    This records only the passing. Record the rest with log_ordered_events, in this order: PLAY
+    Masquerade and the 2 cards drawn, then this tool, then TRASH from HAND if the active player
+    trashed a card. Passed cards are not gained, so never log them as GAIN or TRASH.
+
+    A result identical to the latest events is refused as a likely resend; set repeat=True only if
+    it really happened again. Set correction=True only if the user is correcting a finished game.
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            check_extra_turn(extra_turn)
+            active_id = check_turn(cur, game_id, active_player, turn_number, correction)
+            cards = {}
+            for player, card in passes.items():
+                player_id = resolve_player_id(cur, player)
+                if player_id in cards:
+                    raise ValueError(f"Multiple identifiers refer to {player_id}.")
+                cards[player_id] = resolve_card_id(cur, card) if card is not None else None
+            cur.execute("SELECT player_id, seat_order FROM gameplayers WHERE game_id = %s ORDER BY seat_order;", (game_id,))
+            seats = cur.fetchall()
+            seating = [row[0] for row in seats]
+            if set(cards) != set(seating):
+                raise ValueError(f"Say what every player passed, using null for an empty hand. Players: {', '.join(seating)}.")
+            if any(row[1] is None for row in seats):
+                raise ValueError(f"{game_id} has no recorded seating order, so it is not known who received each card.")
+            matched = match_passes(seating, cards)
+            if not matched:
+                conn.rollback()
+                return "Nothing recorded: fewer than two players had cards in hand, so no cards were passed."
+            check_platinum_colony(cur, game_id, [card_id for *_, card_id in matched])
+            cause = resolve_card_id(cur, "Masquerade")
+            events = [(passer, "PASS", card_id, 1, "HAND", cause, None) for passer, _, card_id in matched]
+            events += [(recipient, "RECEIVE", card_id, 1, None, cause, "HAND") for _, recipient, card_id in matched]
+            insert_player_events(cur, game_id, turn_number, events, repeat, active_id, extra_turn)
+            cur.execute("SELECT card_id, name FROM cards WHERE card_id = ANY(%s);", ([card_id for *_, card_id in matched],))
+            names = {row[0]: row[1] for row in cur.fetchall()}
+        conn.commit()
+        summary = ", ".join(f"{passer} passed {names.get(card_id, card_id)} to {recipient}"
+                            for passer, recipient, card_id in matched)
+        return f"Recorded Masquerade in {game_id}, {describe_turn(turn_number, active_id, active_id, extra_turn)}: {summary}."
+    except Exception as e:
+        conn.rollback()
+        return f"Failed to log Masquerade: {e}"
     finally:
         conn.close()
 
@@ -1117,10 +1189,10 @@ def calculate_final_decks(cur, game_id: str, roster: set[str]) -> dict[str, dict
     decks = {player_id: {copper: 7, estate: 3} for player_id in roster}
     cur.execute("""
         SELECT e.player_id, e.card_id,
-               SUM(CASE WHEN e.action_type IN ('BUY', 'GAIN') THEN e.quantity ELSE -e.quantity END)
+               SUM(CASE WHEN e.action_type IN ('BUY', 'GAIN', 'RECEIVE') THEN e.quantity ELSE -e.quantity END)
         FROM gameevents e JOIN cards c ON c.card_id = e.card_id
         WHERE e.game_id = %s AND c.rules_text IS DISTINCT FROM 'Event'
-          AND e.action_type IN ('BUY', 'GAIN', 'TRASH', 'RETURN', 'PASS')
+          AND e.action_type IN ('BUY', 'GAIN', 'RECEIVE', 'TRASH', 'RETURN', 'PASS')
           AND NOT (e.action_type = 'TRASH' AND e.from_zone IS NOT DISTINCT FROM 'SUPPLY')
         GROUP BY e.player_id, e.card_id;
     """, (game_id,))
@@ -1286,7 +1358,7 @@ def finish_game(game_id: str, winner_identifier: str | None,
             if missing:
                 calculated = calculate_final_decks(cur, game_id, missing)
                 unconfirmed = ("\nNo final deck is saved for the players below. These are calculated from the log "
-                               "and not saved; they miss anything unrecorded and cards received by passing. Confirm "
+                               "and not saved; they miss anything unrecorded. Confirm "
                                f"with the user, then call again with final_decks:\n{describe_decks(cur, calculated)}")
             score_warning = check_scores(cur, game_id, scores, saved, calculated)
         conn.commit()
