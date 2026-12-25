@@ -91,7 +91,7 @@ def resolve_card_id(cur, card_identifier: str) -> str:
     return rows[0][0]
 
 ACTION_TYPES = ("PLAY", "DRAW", "BUY", "GAIN", "TRASH", "DISCARD", "REVEAL", "CLEANUP",
-                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "RECEIVE", "VP_TOKEN")
+                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "RECEIVE", "STAY_IN_PLAY", "VP_TOKEN")
 
 def normalize_action(action_type: str) -> str:
     """Returns the canonical action type, or raises with a suggestion for a likely typo."""
@@ -101,6 +101,9 @@ def normalize_action(action_type: str) -> str:
     close = difflib.get_close_matches(action, ACTION_TYPES, n=1, cutoff=0.5)
     hint = f" Did you mean {close[0]}?" if close else ""
     raise ValueError(f"Unknown action type '{action_type}'.{hint} Use one of: {', '.join(ACTION_TYPES)}.")
+
+# These only ever affect their owner, sometimes on another player's turn.
+OWN_EFFECT_CARDS = ("Monkey", "Pirate", "Diplomat", "Watchtower")
 
 FROM_ZONES = ("HAND", "DECK", "DISCARD", "IN_PLAY", "SUPPLY", "NON_SUPPLY", "TRASH", "SET_ASIDE")
 ZONE_ALIASES = {"DISCARD_PILE": "DISCARD", "DRAW_PILE": "DECK", "PLAY": "IN_PLAY", "MAT": "SET_ASIDE"}
@@ -420,7 +423,10 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     """Counts what a player's cards caused, e.g. Curses given out by their Witch.
 
     Covers events with a recorded cause on this player's own turns, in finished and
-    unfinished games, split by whether they happened to the player or to opponents. Set
+    unfinished games, split by whether they happened to the player or to opponents. Monkey,
+    Pirate, Diplomat and Watchtower are also counted on other players' turns. Corsair and
+    Blockade hurt players on their own turns, so those are shown for the player who was hurt, as
+    "from an opponent's copy"; whose copy it was is not recorded, so do not guess. Set
     cause to one card's name to see only that card. The cause is optional when recording,
     so these are minimum counts: say so, and never treat a missing cause as "it never happened".
     For Masquerade, each passed card is counted twice: as PASS for the giver and RECEIVE for the
@@ -430,25 +436,32 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     def analyze(cur, player_id):
         cause_id = resolve_card_id(cur, cause) if cause else None
         cur.execute("""
-            SELECT cause.name AS cause, e.player_id = e.active_player_id AS own, e.action_type, c.name,
+            SELECT cause.name AS cause,
+                   CASE WHEN (cause.name = 'Corsair' AND e.action_type = 'TRASH' AND e.player_id = e.active_player_id)
+                          OR (cause.name = 'Blockade' AND e.action_type = 'GAIN' AND c.name = 'Curse'
+                              AND e.player_id = e.active_player_id AND e.to_zone IS DISTINCT FROM 'SET_ASIDE')
+                        THEN 'self, from an opponent''s copy'
+                        WHEN e.player_id = %s THEN 'self' ELSE 'opponents' END AS side,
+                   e.action_type, c.name,
                    SUM(e.quantity) AS total, COUNT(DISTINCT e.game_id) AS games
             FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
             JOIN cards c ON c.card_id = e.card_id
-            WHERE e.active_player_id = %s AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
-            GROUP BY cause.name, own, e.action_type, c.name
-            ORDER BY cause.name, own DESC, total DESC, e.action_type, c.name;
-        """, (player_id, cause_id))
+            WHERE CASE WHEN cause.name = ANY(%s) THEN e.player_id ELSE e.active_player_id END = %s
+              AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
+            GROUP BY cause.name, side, e.action_type, c.name
+            ORDER BY cause.name, side DESC, total DESC, e.action_type, c.name;
+        """, (player_id, list(OWN_EFFECT_CARDS), player_id, cause_id))
         rows = cur.fetchall()
         if not rows:
             return f"No events with a recorded cause found for {player_id}{f' and {cause}' if cause else ''}."
-        lines = [f"Recorded effects of {player_id}'s cards on their own turns. Causes are optional, so these are "
+        lines = [f"Recorded effects of {player_id}'s cards. Causes are optional, so these are "
                  "minimum counts."]
         current = None
         for row in rows:
             if row['cause'] != current:
                 current = row['cause']
                 lines.append(f"{current}:")
-            lines.append(f"  - {'self' if row['own'] else 'opponents'}: {row['action_type']} {row['total']}x {row['name']}"
+            lines.append(f"  - {row['side']}: {row['action_type']} {row['total']}x {row['name']}"
                          f" in {row['games']} game{'s' if row['games'] != 1 else ''}")
         return "\n".join(lines)
     return run_analysis(player_identifier, analyze)
@@ -465,6 +478,25 @@ class RecordedEvent(BaseModel):
         f"Where the card ended up, one of: {', '.join(TO_ZONES)}. Only when it is unusual, e.g. gained to HAND."))
     cause: str | None = Field(default=None, description=(
         "The card, Event, Trait or Prophecy that caused this, e.g. Witch for a Curse gained. Only if known."))
+
+
+def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
+    """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn."""
+    cur.execute("""
+        WITH events AS (
+            SELECT e.*, (e.turn_number, gp.seat_order, e.extra_turn) AS position
+            FROM gameevents e JOIN gameplayers gp ON gp.game_id = e.game_id AND gp.player_id = e.active_player_id
+            WHERE e.game_id = %(game)s AND gp.seat_order IS NOT NULL
+              AND (e.turn_number, gp.seat_order, e.extra_turn) <
+                  (%(turn)s, (SELECT seat_order FROM gameplayers WHERE game_id = %(game)s AND player_id = %(player)s), %(extra)s)
+        )
+        SELECT c.name, SUM(e.quantity) FROM events e JOIN cards c ON c.card_id = e.card_id
+        WHERE e.player_id = %(player)s AND e.action_type = 'STAY_IN_PLAY'
+          AND e.position >= COALESCE((SELECT position FROM events WHERE active_player_id = %(player)s
+                                      ORDER BY position DESC LIMIT 1), e.position)
+        GROUP BY c.name ORDER BY c.name;
+    """, {'game': game_id, 'turn': turn_number, 'player': player_id, 'extra': extra_turn})
+    return ", ".join(f"{quantity}x {name}" for name, quantity in cur.fetchall())
 
 
 @mcp.tool()
@@ -490,6 +522,8 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
             cur.execute("SELECT player_id, first_name FROM players WHERE player_id = ANY(%s);",
                         (list({row[key] for row in rows for key in ('player_id', 'active_player_id')} - {None}),))
             names = {player_id: f"{first_name} ({player_id})" for player_id, first_name in cur.fetchall()}
+            left_in_play = {turn: find_cards_left_in_play(cur, game_id, turn[0], turn_number, turn[1])
+                            for turn in {(row['active_player_id'], row['extra_turn']) for row in rows} if turn[0]}
     finally:
         conn.close()
 
@@ -499,7 +533,15 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
     log_output = f"--- Activity for {game_id}, Turn {turn_number} ---\n"
     log_output += "Recorded order (later corrections appear last).\n"
     current = None
+    shown = set()
     for row in rows:
+        turn = (row['active_player_id'], row['extra_turn'])
+        if turn not in shown:
+            shown.add(turn)
+            if left_in_play.get(turn):
+                player = names.get(turn[0], turn[0])
+                log_output += (f"\nStill in play from before {player}, "
+                               f"{describe_turn(turn_number, player, player, turn[1])}: {left_in_play[turn]}\n")
         context = (row['player_id'], row['active_player_id'], row['extra_turn'])
         if context != current:
             current = context
@@ -742,6 +784,16 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     gained and then trashed (Watchtower), record GAIN, then TRASH from DISCARD.
     Give to_zone only when a card ends up somewhere unusual, e.g. GAIN to HAND because of
     Artisan. For a card put on the bottom of the deck, record TOPDECK to DECK_BOTTOM.
+
+    Duration cards: when one is not discarded in Clean-up, record STAY_IN_PLAY for it at the end of
+    that turn, and for a Throne Room that played it. Record it again each turn it stays. For a
+    Duration played on someone else's turn (Pirate), record it right after the PLAY. Record what it
+    does on the later turn with that turn's number and cause set to the Duration, e.g. DRAW because
+    of Wharf. The starting hand is the hand before those effects.
+    Mats and set-aside cards: record SET_ASIDE with the cause, e.g. Island: SET_ASIDE Island from
+    IN_PLAY and Province from HAND, both because of Island; Native Village: SET_ASIDE from DECK. These
+    cards still belong to the player and count in final decks. When they go to the hand (Native
+    Village, Haven, Blockade), record DRAW from SET_ASIDE.
     """
     if not events:
         return "No events supplied; nothing recorded."
