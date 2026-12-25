@@ -136,6 +136,26 @@ def check_turn(cur, game_id: str, player_identifier: str, turn_number: int, corr
                          "are correcting this finished game, call again with correction=True.")
     return player_id
 
+def describe_platinum_colony(uses_platinum_colony: bool | None) -> str:
+    setting = {True: "in use", False: "not in use", None: "not recorded"}[uses_platinum_colony]
+    return f"Platinum and Colony: {setting}."
+
+def find_platinum_colony(cur, card_ids) -> list[str]:
+    """Names of Platinum and Colony, if they are among these cards."""
+    cur.execute("SELECT name FROM cards WHERE name IN ('Platinum', 'Colony') AND card_id = ANY(%s) ORDER BY name;",
+                (list(card_ids),))
+    return [row[0] for row in cur.fetchall()]
+
+def check_platinum_colony(cur, game_id: str, card_ids) -> None:
+    """Refuses Platinum and Colony in a game set up without them. Unknown (older) games allow them."""
+    found = find_platinum_colony(cur, card_ids)
+    if not found:
+        return
+    cur.execute("SELECT uses_platinum_colony FROM games WHERE game_id = %s;", (game_id,))
+    if cur.fetchone()[0] is False:
+        raise ValueError(f"{game_id} is set up without Platinum and Colony, but this includes {' and '.join(found)}. "
+                         "Check with the user; if the game does use them, call set_platinum_colony first.")
+
 def check_extra_turn(extra_turn: int) -> None:
     if extra_turn < 0:
         raise ValueError(f"extra_turn must be 0 (normal turn) or higher, got {extra_turn}.")
@@ -341,8 +361,8 @@ def get_player_strategy(player_identifier: str) -> str:
 
         totals, details = {}, []
         for game_id, cards in games.items():
-            def added(column):
-                return sum(card['added'] for card in cards if card[column])
+            def added(*columns):
+                return sum(card['added'] for card in cards if all(card[column] for column in columns))
             label = classify_strategy(added('is_action'), added('is_treasure'))
             won = bool(cards[0]['won'])
             count, wins = totals.get(label, (0, 0))
@@ -350,7 +370,7 @@ def get_player_strategy(player_identifier: str) -> str:
             actions = ", ".join(f"{card['added']} {card['name']}" for card in cards
                                 if card['is_action'] and card['added']) or "none"
             details.append(f"  - {game_id}: {label}, {'won' if won else 'lost'}. Added {added('is_action')} Actions "
-                           f"({added('is_attack')} Attacks) and {added('is_treasure')} Treasures; trashed "
+                           f"({added('is_action', 'is_attack')} Attacks) and {added('is_treasure')} Treasures; trashed "
                            f"{sum(card['trashed'] for card in cards)}. Actions: {actions}")
         few = " Few games, so treat this as tentative." if len(games) < SMALL_SAMPLE else ""
         summary = [f"  - {label}: {count} game{'s' if count != 1 else ''}, won {rate(wins, count)}"
@@ -485,6 +505,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
         played = by_card_id(played_cards)
         bought = by_card_id(buys)
         draws = [resolve_card_id(cur, card_name) for card_name in mid_turn_draws or []]
+        check_platinum_colony(cur, game_id, [*draws, *(card_id for cards in (hand, played, bought)
+                                                       for card_id, quantity in cards.items() if quantity)])
 
         def log_event(action, card_id, quantity):
             cur.execute("""
@@ -581,6 +603,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
         player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
         active_id = check_turn(cur, game_id, active_player, turn_number, correction) if active_player else player_id
         card_id = resolve_card_id(cur, card_identifier)
+        check_platinum_colony(cur, game_id, [card_id])
         insert_events(cur, game_id, player_id, turn_number, [(action, card_id, quantity)], repeat, active_id, extra_turn)
         conn.commit()
         return f"Successfully logged {action} for {player_id}, {describe_turn(turn_number, player_id, active_id, extra_turn)}."
@@ -621,6 +644,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
             active_id = check_turn(cur, game_id, active_player, turn_number, correction) if active_player else player_id
             prepared = [(action, resolve_card_id(cur, event.card_identifier), event.quantity)
                         for action, event in zip(actions, events)]
+            check_platinum_colony(cur, game_id, [card_id for _, card_id, _ in prepared])
             insert_events(cur, game_id, player_id, turn_number, prepared, repeat, active_id, extra_turn)
         conn.commit()
         return f"Recorded {len(events)} ordered events for {player_id} in {game_id}, {describe_turn(turn_number, player_id, active_id, extra_turn)}."
@@ -645,13 +669,18 @@ def find_registered_player(cur, identifier: str) -> str | None:
 
 
 @mcp.tool()
-def start_smart_game(player_names: list[str], expansion_set: str = "Base 2E", notes: str = "",
+def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
+                     expansion_set: str = "Base 2E", notes: str = "",
                      new_players: list[str] | None = None) -> str:
     """Starts a new game for registered players, matched by alias, first name or ID.
 
     List player_names in turn order, starting with whoever goes first; it is saved as the
     seat order. Ask the user if they have not said who goes first. expansion_set should
     match the cards' expansion name, e.g. "Base 2E".
+
+    uses_platinum_colony says whether Platinum and Colony are in this game. They are
+    optional in any game but always come as a pair. Never assume: if the user has not
+    said, ask "Are you playing with Platinum and Colony?" before calling this.
 
     If any name is not recognized, nothing is created and the known players are
     returned. Ask the user whether each unrecognized name is a typo or nickname for
@@ -705,7 +734,8 @@ def start_smart_game(player_names: list[str], expansion_set: str = "Base 2E", no
             cur.execute("SELECT game_id FROM games WHERE game_id LIKE 'G-%%' ORDER BY CAST(SUBSTRING(game_id FROM 3) AS INTEGER) DESC LIMIT 1;")
             row = cur.fetchone()
             new_game_id = f"G-{int(row[0].split('-')[1]) + 1}" if row else "G-100"
-            cur.execute("INSERT INTO games (game_id, expansion_set, notes) VALUES (%s, %s, %s);", (new_game_id, expansion_set, notes))
+            cur.execute("INSERT INTO games (game_id, expansion_set, notes, uses_platinum_colony) VALUES (%s, %s, %s, %s);",
+                        (new_game_id, expansion_set, notes, uses_platinum_colony))
             for player_id, name in to_register:
                 cur.execute("INSERT INTO players (player_id, first_name) VALUES (%s, %s);", (player_id, name))
             for seat, player_id in enumerate(roster, start=1):
@@ -713,7 +743,8 @@ def start_smart_game(player_names: list[str], expansion_set: str = "Base 2E", no
                             (new_game_id, player_id, seat))
         conn.commit()
         registered = f" Registered new player(s): {', '.join(name for _, name in to_register)}." if to_register else ""
-        return f"Successfully started game {new_game_id}. Turn order: {', '.join(roster.values())}.{registered}"
+        return (f"Successfully started game {new_game_id}. Turn order: {', '.join(roster.values())}. "
+                f"{describe_platinum_colony(uses_platinum_colony)}{registered}")
     except Exception as e:
         if conn is not None:
             conn.rollback()
@@ -724,15 +755,52 @@ def start_smart_game(player_names: list[str], expansion_set: str = "Base 2E", no
 
 @mcp.tool()
 def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
-    """Logs the 10 Kingdom cards using strict card_id validation."""
+    """Logs the 10 Kingdom cards using strict card_id validation.
+
+    Leave out Platinum and Colony; they are set with start_smart_game or set_platinum_colony.
+    """
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            for card_name in kingdom_cards:
-                valid_id = resolve_card_id(cur, card_name)
+            card_ids = [resolve_card_id(cur, card_name) for card_name in kingdom_cards]
+            if find_platinum_colony(cur, card_ids):
+                raise ValueError("Platinum and Colony are not Kingdom cards. Leave them out of this list and use "
+                                 "set_platinum_colony to say whether the game includes them.")
+            for valid_id in card_ids:
                 cur.execute("INSERT INTO gamekingdomcards (game_id, card_id) VALUES (%s, %s);", (game_id, valid_id))
         conn.commit()
         return f"Successfully logged {len(kingdom_cards)} kingdom cards for {game_id}."
+    except Exception as e:
+        conn.rollback()
+        return f"Error: {e}"
+    finally:
+        conn.close()
+
+@mcp.tool()
+def set_platinum_colony(game_id: str, uses_platinum_colony: bool) -> str:
+    """Corrects whether a game includes Platinum and Colony, which always come as a pair.
+
+    New games get this from start_smart_game. Use this to fix a mistake or fill in an older
+    game, and only with what the user has said. Refuses "not in use" if either is recorded.
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE games SET uses_platinum_colony = %s WHERE game_id = %s;", (uses_platinum_colony, game_id))
+            if cur.rowcount != 1:
+                raise ValueError(f"Game {game_id} was not found.")
+            if not uses_platinum_colony:
+                cur.execute("""
+                    SELECT card_id FROM gameevents WHERE game_id = %(game)s AND card_id IS NOT NULL
+                    UNION SELECT card_id FROM turnstartinghands WHERE game_id = %(game)s
+                    UNION SELECT card_id FROM finaldeckcomposition WHERE game_id = %(game)s;
+                """, {'game': game_id})
+                found = find_platinum_colony(cur, [row[0] for row in cur.fetchall()])
+                if found:
+                    raise ValueError(f"{' and '.join(found)} already recorded in {game_id}. If that was a mistake, "
+                                     "correct those records first.")
+        conn.commit()
+        return f"Updated {game_id}. {describe_platinum_colony(uses_platinum_colony)}"
     except Exception as e:
         conn.rollback()
         return f"Error: {e}"
@@ -753,8 +821,9 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
         check_extra_turn(extra_turn)
         with conn.cursor() as cur:
             player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
-            for card_name, quantity in hand.items():
-                card_id = resolve_card_id(cur, card_name)
+            cards = [(resolve_card_id(cur, card_name), quantity) for card_name, quantity in hand.items()]
+            check_platinum_colony(cur, game_id, [card_id for card_id, quantity in cards if quantity])
+            for card_id, quantity in cards:
                 if quantity == 0:
                     continue
                 cur.execute("INSERT INTO turnstartinghands (game_id, player_id, turn_number, card_id, quantity, extra_turn) VALUES (%s, %s, %s, %s, %s, %s);",
@@ -908,16 +977,19 @@ def check_tiebreaks(scores: dict[str, int], ranks: dict[str, int], turns: dict[s
             raise ValueError(f"{counts}, so {a} places higher. {fix}")
 
 def calculate_final_decks(cur, game_id: str, roster: set[str]) -> dict[str, dict[str, int]]:
-    """Works out decks from a 7 Copper, 3 Estate start plus recorded gains, minus losses."""
+    """Works out decks from a 7 Copper, 3 Estate start plus recorded gains, minus losses.
+
+    Events are bought but never enter a deck, so they are left out.
+    """
     copper, estate = resolve_card_id(cur, "Copper"), resolve_card_id(cur, "Estate")
     decks = {player_id: {copper: 7, estate: 3} for player_id in roster}
     cur.execute("""
-        SELECT player_id, card_id,
-               SUM(CASE WHEN action_type IN ('BUY', 'GAIN') THEN quantity ELSE -quantity END)
-        FROM gameevents
-        WHERE game_id = %s AND card_id IS NOT NULL
-          AND action_type IN ('BUY', 'GAIN', 'TRASH', 'RETURN', 'PASS')
-        GROUP BY player_id, card_id;
+        SELECT e.player_id, e.card_id,
+               SUM(CASE WHEN e.action_type IN ('BUY', 'GAIN') THEN e.quantity ELSE -e.quantity END)
+        FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+        WHERE e.game_id = %s AND c.rules_text IS DISTINCT FROM 'Event'
+          AND e.action_type IN ('BUY', 'GAIN', 'TRASH', 'RETURN', 'PASS')
+        GROUP BY e.player_id, e.card_id;
     """, (game_id,))
     for player_id, card_id, change in cur.fetchall():
         if player_id in decks:
@@ -1013,6 +1085,7 @@ def finish_game(game_id: str, winner_identifier: str | None,
                 for card_name, quantity in cards.items():
                     card_id = resolve_card_id(cur, card_name)
                     deck[card_id] = deck.get(card_id, 0) + quantity
+                check_platinum_colony(cur, game_id, deck)
 
             for player_id in sorted(roster):
                 # A call without turns_taken keeps a count reported earlier.
@@ -1076,17 +1149,19 @@ def add_game_note(game_id: str, note: str) -> str:
 
 @mcp.tool()
 def get_game_notes(game_id: str) -> str:
-    """Retrieves game context notes, including any recorded simulation labels.
+    """Retrieves whether a game uses Platinum and Colony, plus its context notes.
 
-    Consult before interpreting a game's history; absence of a simulation note
+    Notes include any simulation labels. Consult before interpreting a game's history; absence of a simulation note
     does not prove events were observed. Notes do not filter statistics.
     """
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT notes FROM games WHERE game_id = %s;", (game_id,))
+            cur.execute("SELECT notes, uses_platinum_colony FROM games WHERE game_id = %s;", (game_id,))
             row = cur.fetchone()
-        return (row[0] or "No notes recorded.") if row else f"Game {game_id} was not found."
+        if not row:
+            return f"Game {game_id} was not found."
+        return f"{describe_platinum_colony(row[1])}\n{row[0] or 'No notes recorded.'}"
     finally:
         conn.close()
 
