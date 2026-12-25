@@ -103,7 +103,13 @@ def normalize_action(action_type: str) -> str:
     raise ValueError(f"Unknown action type '{action_type}'.{hint} Use one of: {', '.join(ACTION_TYPES)}.")
 
 # These only ever affect their owner, sometimes on another player's turn.
-OWN_EFFECT_CARDS = ("Monkey", "Pirate", "Diplomat", "Watchtower")
+OWN_EFFECT_CARDS = ("Diplomat", "Mapmaker", "Moat", "Monkey", "Pirate", "Shield", "Stowaway", "Watchtower")
+
+def refuse_one_sided_pass(actions, correction: bool) -> None:
+    """A pass recorded for one player only would take a card from one deck and never add it to another."""
+    if not correction and any(action in ("PASS", "RECEIVE") for action in actions):
+        raise ValueError("Use log_masquerade for passed cards, so that both the giver and the receiver are recorded. "
+                         "Only to repair one side of a recorded pass, call again with correction=True.")
 
 FROM_ZONES = ("HAND", "DECK", "DISCARD", "IN_PLAY", "SUPPLY", "NON_SUPPLY", "TRASH", "SET_ASIDE")
 ZONE_ALIASES = {"DISCARD_PILE": "DISCARD", "DRAW_PILE": "DECK", "PLAY": "IN_PLAY", "MAT": "SET_ASIDE"}
@@ -423,8 +429,9 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     """Counts what a player's cards caused, e.g. Curses given out by their Witch.
 
     Covers events with a recorded cause on this player's own turns, in finished and
-    unfinished games, split by whether they happened to the player or to opponents. Monkey,
-    Pirate, Diplomat and Watchtower are also counted on other players' turns. Corsair and
+    unfinished games, split by whether they happened to the player or to opponents. Cards
+    that only affect their owner, such as Moat, Monkey and Pirate, are also counted on other
+    players' turns. Corsair and
     Blockade hurt players on their own turns, so those are shown for the player who was hurt, as
     "from an opponent's copy"; whose copy it was is not recorded, so do not guess. Set
     cause to one card's name to see only that card. The cause is optional when recording,
@@ -481,7 +488,10 @@ class RecordedEvent(BaseModel):
 
 
 def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
-    """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn."""
+    """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
+
+    Never looks back further than the turn before, so gaps in the log do not show stale cards.
+    """
     cur.execute("""
         WITH events AS (
             SELECT e.*, (e.turn_number, gp.seat_order, e.extra_turn) AS position
@@ -492,6 +502,8 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
         )
         SELECT c.name, SUM(e.quantity) FROM events e JOIN cards c ON c.card_id = e.card_id
         WHERE e.player_id = %(player)s AND e.action_type = 'STAY_IN_PLAY'
+          AND e.position >= (%(turn)s - 1, (SELECT seat_order FROM gameplayers
+                                            WHERE game_id = %(game)s AND player_id = %(player)s), 0)
           AND e.position >= COALESCE((SELECT position FROM events WHERE active_player_id = %(player)s
                                       ORDER BY position DESC LIMIT 1), e.position)
         GROUP BY c.name ORDER BY c.name;
@@ -712,7 +724,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     """Logs an individual discrete game action (e.g. out-of-turn DISCARD events).
 
     action_type is one of PLAY, DRAW, BUY, GAIN, TRASH, DISCARD, REVEAL, CLEANUP,
-    TOPDECK, SET_ASIDE, RETURN, PASS and RECEIVE (use log_masquerade for these) or VP_TOKEN (quantity is
+    TOPDECK, SET_ASIDE, RETURN, STAY_IN_PLAY or VP_TOKEN (quantity is
     the tokens, card is the source). An event identical to the one just recorded is
     refused as a likely resend; set repeat=True only if it really happened again.
     Finished games are refused; set correction=True only if the user is correcting one.
@@ -738,6 +750,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     cur = conn.cursor()
     try:
         action, zone = normalize_action(action_type), normalize_zone(from_zone)
+        refuse_one_sided_pass([action], correction)
         destination = normalize_zone(to_zone, "to_zone")
         check_quantities("Event", {card_identifier: quantity}, minimum=1)
         check_extra_turn(extra_turn)
@@ -802,6 +815,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
         with conn.cursor() as cur:
             check_extra_turn(extra_turn)
             actions = [normalize_action(event.action_type) for event in events]
+            refuse_one_sided_pass(actions, correction)
             zones = [normalize_zone(event.from_zone) for event in events]
             destinations = [normalize_zone(event.to_zone, "to_zone") for event in events]
             player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)

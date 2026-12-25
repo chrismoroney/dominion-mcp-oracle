@@ -165,21 +165,23 @@ hand. Each card goes to the next player in `seat_order` who has cards in hand, a
 a PASS for the player who gave it and a RECEIVE for the player who got it. Both count in
 calculated decks. Passed cards are not gained, so they are not in buy or strategy reports.
 Record the PLAY and DRAW before this call and any TRASH after it, with `log_ordered_events`.
-No migration is required.
+`log_game_event` and `log_ordered_events` refuse PASS and RECEIVE, which would record only one
+side, unless `correction=True`. No migration is required.
 
 ## Durations and mats
 
 Record `STAY_IN_PLAY` at the end of a turn for each card that is not discarded in Clean-up
 (Durations, and a Throne Room that played one), and again each turn it stays. `get_turn_log`
-then shows what was still in play when each turn began. Effects on a later turn are normal
+then shows what was still in play when each turn began. It looks back one turn at most, so a
+gap in the log can hide a card but never shows a stale one. Effects on a later turn are normal
 events on that turn, with the Duration as the cause.
 
 Cards on a mat or set aside are recorded as `SET_ASIDE`, with the cause (Island, Native
 Village, Haven, Blockade). They still belong to the player, so calculated decks keep them.
 When they return to the hand, record `DRAW` from `SET_ASIDE`.
 
-`get_card_effects` credits Monkey, Pirate, Diplomat and Watchtower to their owner on any
-turn. Whose Corsair or Blockade hurt a player is not recorded. No migration is required.
+`get_card_effects` credits cards that only affect their owner (Moat, Monkey, Pirate and the
+others in `OWN_EFFECT_CARDS`) to that player on any turn. Whose Corsair or Blockade hurt a player is not recorded. No migration is required.
 
 ## Lost connections
 
