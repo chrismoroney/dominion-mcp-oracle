@@ -232,6 +232,46 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('no recorded seating order', self.masquerade({'Alice': 'Estate', 'Bob': 'Copper'}))
         self.assertEqual(self.events(), [])
 
+    def test_cards_left_in_play(self):
+        self.add_cards('Wharf', 'Outpost', 'Pirate')
+        self.event('Alice', 'STAY_IN_PLAY', 'Wharf')
+        self.event('Alice', 'stay in play', 'Outpost')
+        self.event('Bob', 'BUY', 'Gold')
+        self.event('Alice', 'DRAW', 'Copper', quantity=2, extra_turn=1, cause='Wharf')
+        self.event('Alice', 'STAY_IN_PLAY', 'Pirate', active_player='Bob')
+        self.event('Alice', 'DRAW', 'Copper', turn=2)
+        self.event('Bob', 'BUY', 'Gold', turn=2)
+        self.event('Alice', 'BUY', 'Gold', turn=3)
+        first, second, third = (call('get_turn_log', 'G-1', turn) for turn in (1, 2, 3))
+        self.assertEqual(first.count('Still in play'), 1)
+        self.assertIn('extra turn 1): 1x Outpost, 1x Wharf', first)
+        self.assertIn('Still in play from before Alice (P001), Turn 2: 1x Pirate\n', second)
+        self.assertNotIn('Still in play', third)
+        self.assertIn('- P001: 7 Copper, 1 Gold, 3 Estate', self.finish())
+
+    def test_mats_still_belong_to_the_player(self):
+        self.add_cards('Island', victory=True)
+        self.event('Alice', 'GAIN', 'Island')
+        self.event('Alice', 'SET_ASIDE', 'Island', from_zone='IN_PLAY', cause='Island')
+        self.event('Alice', 'SET_ASIDE', 'Estate', from_zone='HAND', cause='Island')
+        result = self.finish((5, 3))
+        self.assertIn('- P001: 7 Copper, 3 Estate, 1 Island', result)
+        self.assertNotIn('WARNING', result)
+
+    def test_card_effects_on_other_players_turns(self):
+        self.add_cards('Monkey', 'Corsair', 'Blockade')
+        self.event('Bob', 'DRAW', 'Copper', active_player='Alice', cause='Monkey')
+        self.event('Alice', 'TRASH', 'Gold', cause='Corsair')
+        self.event('Alice', 'GAIN', 'Curse', cause='Blockade')
+        self.event('Alice', 'GAIN', 'Silver', to_zone='SET_ASIDE', cause='Blockade')
+        alice, bob = call('get_card_effects', 'Alice'), call('get_card_effects', 'Bob')
+        self.assertNotIn('Monkey', alice)
+        self.assertIn("Corsair:\n  - self, from an opponent's copy: TRASH 1x Gold", alice)
+        self.assertIn("self, from an opponent's copy: GAIN 1x Curse", alice)
+        self.assertIn('  - self: GAIN 1x Silver', alice)
+        self.assertIn('Monkey:\n  - self: DRAW 1x Copper', bob)
+        self.assertNotIn('Corsair', bob)
+
     def test_card_effects(self):
         self.assertIn('No events with a recorded cause', call('get_card_effects', 'Alice'))
         self.event('Bob', 'GAIN', 'Curse', active_player='Alice', from_zone='SUPPLY', cause='Witch')

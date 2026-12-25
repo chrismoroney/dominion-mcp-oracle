@@ -167,6 +167,20 @@ calculated decks. Passed cards are not gained, so they are not in buy or strateg
 Record the PLAY and DRAW before this call and any TRASH after it, with `log_ordered_events`.
 No migration is required.
 
+## Durations and mats
+
+Record `STAY_IN_PLAY` at the end of a turn for each card that is not discarded in Clean-up
+(Durations, and a Throne Room that played one), and again each turn it stays. `get_turn_log`
+then shows what was still in play when each turn began. Effects on a later turn are normal
+events on that turn, with the Duration as the cause.
+
+Cards on a mat or set aside are recorded as `SET_ASIDE`, with the cause (Island, Native
+Village, Haven, Blockade). They still belong to the player, so calculated decks keep them.
+When they return to the hand, record `DRAW` from `SET_ASIDE`.
+
+`get_card_effects` credits Monkey, Pirate, Diplomat and Watchtower to their owner on any
+turn. Whose Corsair or Blockade hurt a player is not recorded. No migration is required.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
