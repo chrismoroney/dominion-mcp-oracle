@@ -23,6 +23,8 @@ class FakeCursor:
             self.events.append((params[3], NAMES[params[4]], params[5]))
         elif sql.startswith('INSERT INTO turnstartinghands'):
             self.hand[NAMES[params[3]]] = params[4]
+        elif "name IN ('Platinum', 'Colony')" in sql:
+            self.rows = []
         elif 'plus_coin > 0' in sql:
             values = {'P021': 5, 'B029': 3, 'B028': 2, 'B027': 1}
             self.rows = [(c, value) for c, value in values.items() if c in params[0]]

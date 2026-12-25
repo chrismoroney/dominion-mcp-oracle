@@ -25,6 +25,8 @@ class FakeCursor:
             self.hands.append(tuple(params))
         elif 'FROM games g' in sql:
             self.rows = [(self.winning_score, p) for p in self.roster] if params[0] == 'G-1' else []
+        elif "name IN ('Platinum', 'Colony')" in sql:
+            self.rows = []
         elif 'ORDER BY event_id DESC' in sql:
             turn = [(p, a, c, q, *context) for g, p, t, a, c, q, *context in self.events if (g, t) == params[:2]]
             self.rows = turn[::-1][:params[2]]

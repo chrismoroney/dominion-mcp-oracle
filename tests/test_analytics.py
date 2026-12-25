@@ -70,12 +70,13 @@ class AnalyticsTests(unittest.TestCase):
     def test_strategy_summary(self):
         result = self.run_tool('get_player_strategy', [
             card('G-1', 'Gold', 6, 'is_treasure', won=True), card('G-1', 'Witch', 1, won=True, attack=True),
+            card('G-1', 'Sword', 1, 'is_treasure', won=True, attack=True),  # a Treasure Attack is not an Action
             card('G-1', 'Estate', kind=None, trashed=2, won=True),
             card('G-2', 'Village', 5), card('G-2', 'Silver', 2, 'is_treasure')], 'Chris')
         self.assertIn('over 2 finished game(s). Few games', result)
         self.assertIn('Big Money: 1 game, won 1 of 1 (100%)', result)
         self.assertIn('Engine: 1 game, won 0 of 1 (0%)', result)
-        self.assertIn('G-1: Big Money, won. Added 1 Actions (1 Attacks) and 6 Treasures; trashed 2. Actions: 1 Witch', result)
+        self.assertIn('G-1: Big Money, won. Added 1 Actions (1 Attacks) and 7 Treasures; trashed 2. Actions: 1 Witch', result)
 
 
 if __name__ == '__main__':

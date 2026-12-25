@@ -155,7 +155,8 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
   `turns_taken` if the log is incomplete. Players with no recorded turns are not checked.
 - **Final decks:** `finaldeckcomposition` stores only decks passed in `final_decks`. If
   one is missing, `finish_game` returns a deck calculated from the log for the user to
-  confirm. It assumes a start of 7 Copper and 3 Estates.
+  confirm. It assumes a start of 7 Copper and 3 Estates and leaves out Events, which are
+  bought but never enter a deck.
 
 The database also rejects events with an unknown card ID, a missing game, player, turn
 or action, a turn below 1 or a negative quantity. These catch broken rows, not illegal
@@ -186,6 +187,28 @@ requires an explicit ID when a name matches multiple valid entries. Existing bad
 rows and references are not automatically deleted or repaired. Restart Claude
 Desktop after updating so it reloads the new tool schema. No migration is required.
 
+## Platinum and Colony
+
+These need `migrations/002_platinum_colony.sql`. Apply it before restarting Claude Desktop
+with the updated server (the previous server also works with it applied). Run this from the
+project root:
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/002_platinum_colony.sql
+```
+
+Platinum and Colony are optional in any game but always come as a pair, so
+`games.uses_platinum_colony` holds one setting: true, false, or NULL for older games where
+it was not recorded.
+
+- `start_smart_game` requires `uses_platinum_colony`. The Oracle asks if the user has not said.
+- When it is false, the recording tools and `final_decks` refuse either card. When it is
+  true or NULL, they are recorded like Gold or Province.
+- `set_platinum_colony(game_id, uses_platinum_colony)` corrects the setting. It refuses
+  false if either card is already recorded in that game.
+- `get_game_notes` shows the setting. `set_kingdom_cards` refuses both cards, since they are
+  not Kingdom cards.
+
 ## Starting games with unrecognized players
 
 `start_smart_game` no longer registers unknown names automatically, because a typo
@@ -195,7 +218,7 @@ registered players so the user can be asked. To add someone who really is new,
 list them in both arguments:
 
 ```json
-{"player_names": ["Alice", "Zed"], "new_players": ["Zed"]}
+{"player_names": ["Alice", "Zed"], "uses_platinum_colony": true, "new_players": ["Zed"]}
 ```
 
 Names in `new_players` that already match a registered player use that player, and

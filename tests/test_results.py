@@ -39,7 +39,10 @@ class FakeCursor:
             self.decks.setdefault(params[1], {})[params[2]] = params[3]
         elif 'DISTINCT player_id FROM finaldeck' in sql:
             self.rows = [(player,) for player in self.decks]
+        elif "name IN ('Platinum', 'Colony')" in sql:
+            self.rows = []
         elif 'FROM gameevents' in sql:
+            assert "c.rules_text IS DISTINCT FROM 'Event'" in sql  # Events never enter a deck
             self.rows = list(self.changes)
         elif 'FROM cards' in sql:
             self.rows = []

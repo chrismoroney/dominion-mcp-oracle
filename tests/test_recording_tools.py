@@ -93,8 +93,9 @@ class RecordingTests(unittest.TestCase):
     def test_note_append_and_read(self):
         self.assertIn('Added note', call('add_game_note', 'G-520', 'Turns 3-10 simulated'))
         self.assertEqual(self.cur.execute.call_args.args[1], ('Turns 3-10 simulated', 'G-520'))
-        self.cur.fetchone.return_value = ('Turns 3-10 simulated',)
-        self.assertEqual(call('get_game_notes', 'G-520'), 'Turns 3-10 simulated')
+        for uses, text in ((True, 'in use'), (False, 'not in use'), (None, 'not recorded')):
+            self.cur.fetchone.return_value = ('Turns 3-10 simulated', uses)
+            self.assertEqual(call('get_game_notes', 'G-520'), f'Platinum and Colony: {text}.\nTurns 3-10 simulated')
 
     def test_ordered_events_preserve_input_sequence(self):
         events = [oracle.RecordedEvent(action_type=action, card_identifier=card, quantity=qty)
