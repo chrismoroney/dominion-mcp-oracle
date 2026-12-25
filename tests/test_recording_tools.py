@@ -56,10 +56,12 @@ class RecordingTests(unittest.TestCase):
 
     def finish(self, scores=None, ranks=None):
         self.cur.fetchone.return_value = ('G-520',)
-        self.cur.fetchall.return_value = [('Dad',), ('Chris',)]
-        return call('finish_game', 'G-520', 'Dad',
-                    scores if scores is not None else {'Dad': 20, 'Chris': 15},
-                    ranks if ranks is not None else {'Dad': 1, 'Chris': 2})
+        self.cur.fetchall.side_effect = lambda: ([('Dad',), ('Chris',)]
+                                                 if 'FROM gameplayers' in self.cur.execute.call_args.args[0] else [])
+        with patch.object(oracle, 'check_scores', return_value=''):
+            return call('finish_game', 'G-520', 'Dad',
+                        scores if scores is not None else {'Dad': 20, 'Chris': 15},
+                        ranks if ranks is not None else {'Dad': 1, 'Chris': 2})
 
     def test_finish_updates_all_players_and_game(self):
         self.assertIn('winner Dad, 20 VP', self.finish())

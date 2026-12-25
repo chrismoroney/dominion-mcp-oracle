@@ -55,6 +55,7 @@ class DatabaseTests(unittest.TestCase):
             self.run_sql("""INSERT INTO cards (card_id, name, expansion, cost_coin, plus_coin, is_treasure, is_victory, is_action)
                             VALUES (%s, %s, 'Test', %s, %s, %s, %s, %s)""",
                          (card_id, name, cost, coins, *(kind == k for k in ('treasure', 'victory', 'action'))))
+        self.run_sql("UPDATE cards SET rules_text = 'Basic Supply' WHERE name IN ('Copper', 'Silver', 'Gold', 'Estate', 'Curse')")
         self.new_game('G-1')
         url = psycopg2.extensions.make_dsn(TEST_DATABASE_URL, options=f'-c search_path={self.schema}')
         patcher = patch.object(oracle, 'DATABASE_URL', url)
@@ -137,6 +138,51 @@ class DatabaseTests(unittest.TestCase):
         result = self.finish(final_decks={'Alice': {'Coppers': 7}})
         self.assertIn('- P002: 7 Copper, 1 Curse', result)
         self.assertEqual(self.run_sql('SELECT player_id, card_id, count FROM finaldeckcomposition'), [('P001', 'B027', 7)])
+
+    def add_cards(self, *names, rules_text=None, victory=False):
+        start = self.run_sql('SELECT COUNT(*) FROM cards')[0][0]
+        for number, name in enumerate(names, start=start):
+            self.run_sql("INSERT INTO cards (card_id, name, expansion, rules_text, is_victory) VALUES (%s, %s, 'Test', %s, %s)",
+                         (f'X{number}', name, rules_text, victory))
+
+    def kingdom(self):
+        return {row[0] for row in self.run_sql("SELECT c.name FROM gamekingdomcards k JOIN cards c USING (card_id) WHERE game_id = 'G-1'")}
+
+    def test_kingdom_size_warns_but_saves(self):
+        self.add_cards(*(f'Card {n}' for n in range(10)))
+        self.add_cards('Looting', rules_text='Event')
+        self.add_cards('Cheap', rules_text='Trait')
+        self.add_cards('Sword', rules_text='Loot')
+        ten = [f'Card {n}' for n in range(10)]
+        result = call('set_kingdom_cards', 'G-1', [*ten, 'Looting', 'Cheap'], replace=True)
+        self.assertIn('Successfully logged 12', result)
+        self.assertNotIn('WARNING', result)
+        self.assertIn('now has 11 Kingdom cards', call('set_kingdom_cards', 'G-1', ['Smithy']))
+        self.assertIn('Smithy', self.kingdom())
+        for cards, message in ((['Witch', 'Copper', 'Sword'], 'Not Kingdom cards: Copper, Sword'),
+                               (['Witch', 'Witches'], 'Listed twice or already recorded: Witch'),
+                               (['Smithy'], 'already recorded: Smithy'), (['Colony'], 'set_platinum_colony')):
+            self.assertIn(message, call('set_kingdom_cards', 'G-1', cards))
+        self.assertIn('now has 9', call('set_kingdom_cards', 'G-1', ten[:9], replace=True))
+        self.assertEqual(self.kingdom(), set(ten[:9]))
+        self.assertIn('Error', call('set_kingdom_cards', 'G-1', ['Copper'], replace=True))
+        self.assertEqual(self.kingdom(), set(ten[:9]))
+
+    def test_scores_are_checked_against_decks_and_tokens(self):
+        decks = {'Alice': {'Copper': 7, 'Estate': 3}, 'Bob': {'Colony': 2, 'Curse': 1}}
+        self.event('Alice', 'VP_TOKEN', 'Smithy', quantity=4)
+        self.assertNotIn('WARNING', self.finish((7, 19), (2, 1), 'Bob', final_decks=decks))
+        result = self.finish((3, 19), (2, 1), 'Bob')
+        self.assertIn('P001: reported 3 VP, but the saved final deck gives 3 and recorded victory tokens add 4, for 7', result)
+        self.assertNotIn('P002', result.split('WARNING')[1])
+        self.assertEqual(self.run_sql("SELECT score FROM gameplayers WHERE player_id = 'P001'"), [(3,)])
+
+    def test_scores_without_saved_decks_and_unknown_victory_cards(self):
+        self.add_cards('Mystery Hall', victory=True)
+        self.event('Bob', 'BUY', 'Mystery Hall')
+        result = self.finish((30, 20))
+        self.assertIn('P001: reported 30 VP, but the deck calculated from the log gives 3', result)
+        self.assertIn('P002: not checked, because the value of Mystery Hall is not known', result)
 
     def test_analytics(self):
         self.new_game('G-2')

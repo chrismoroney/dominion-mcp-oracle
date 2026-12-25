@@ -753,11 +753,19 @@ def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
         if conn is not None:
             conn.close()
 
-@mcp.tool()
-def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
-    """Logs the 10 Kingdom cards using strict card_id validation.
+KINGDOM_SIZE = 10
+# Values of cards.rules_text.
+NEVER_IN_KINGDOM = ("Basic Supply", "Basic Prosperity Supply", "Loot")
+LANDSCAPES = ("Event", "Trait", "Prophecy")
 
-    Leave out Platinum and Colony; they are set with start_smart_game or set_platinum_colony.
+@mcp.tool()
+def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = False) -> str:
+    """Logs the 10 Kingdom cards, plus any Events, Traits and Prophecies in the game.
+
+    Leave out basic cards such as Copper and Province. Platinum and Colony are set with
+    start_smart_game or set_platinum_colony. Adds to the cards already recorded; set
+    replace=True to correct the list by recording only these. Warns, without refusing,
+    if the game does not have 10 Kingdom cards: ask the user whether that is right.
     """
     conn = get_db_connection()
     try:
@@ -766,10 +774,27 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
             if find_platinum_colony(cur, card_ids):
                 raise ValueError("Platinum and Colony are not Kingdom cards. Leave them out of this list and use "
                                  "set_platinum_colony to say whether the game includes them.")
+            if replace:
+                cur.execute("DELETE FROM gamekingdomcards WHERE game_id = %s;", (game_id,))
+            cur.execute("SELECT card_id FROM gamekingdomcards WHERE game_id = %s;", (game_id,))
+            recorded = [row[0] for row in cur.fetchall()]
+            cur.execute("SELECT card_id, name, rules_text FROM cards WHERE card_id = ANY(%s);", ([*recorded, *card_ids],))
+            cards = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+            wrong = sorted({cards[card_id][0] for card_id in card_ids if cards[card_id][1] in NEVER_IN_KINGDOM})
+            if wrong:
+                raise ValueError(f"Not Kingdom cards: {', '.join(wrong)}. Leave out basic cards and Loot.")
+            repeated = sorted({cards[card_id][0] for card_id in card_ids if [*recorded, *card_ids].count(card_id) > 1})
+            if repeated:
+                raise ValueError(f"Listed twice or already recorded: {', '.join(repeated)}. List only new cards, or "
+                                 "set replace=True with the full list.")
             for valid_id in card_ids:
                 cur.execute("INSERT INTO gamekingdomcards (game_id, card_id) VALUES (%s, %s);", (game_id, valid_id))
         conn.commit()
-        return f"Successfully logged {len(kingdom_cards)} kingdom cards for {game_id}."
+        kingdom = sum(rules_text not in LANDSCAPES for _, rules_text in cards.values())
+        warning = "" if kingdom == KINGDOM_SIZE else (
+            f" WARNING: the game now has {kingdom} Kingdom cards, not counting Events, Traits and Prophecies. "
+            f"Most games have {KINGDOM_SIZE}. Check with the user.")
+        return f"Successfully logged {len(kingdom_cards)} kingdom cards for {game_id}.{warning}"
     except Exception as e:
         conn.rollback()
         return f"Error: {e}"
@@ -996,6 +1021,46 @@ def calculate_final_decks(cur, game_id: str, roster: set[str]) -> dict[str, dict
             decks[player_id][card_id] = decks[player_id].get(card_id, 0) + int(change)
     return decks
 
+FIXED_VP = {"Estate": 1, "Duchy": 3, "Province": 6, "Colony": 10, "Curse": -1,
+            "Harem": 2, "Island": 2, "Mill": 1, "Nobles": 2}
+VARIABLE_VP = ("Gardens", "Duke")
+
+def score_deck(cards: dict[str, int]) -> int:
+    """Victory points from a final deck, given card names and quantities."""
+    points = sum(FIXED_VP.get(name, 0) * quantity for name, quantity in cards.items())
+    points += cards.get("Gardens", 0) * (sum(cards.values()) // 10)
+    return points + cards.get("Duke", 0) * cards.get("Duchy", 0)
+
+def check_scores(cur, game_id: str, scores: dict[str, int], saved: dict[str, dict[str, int]],
+                 calculated: dict[str, dict[str, int]]) -> str:
+    """Describes scores that differ from the final deck plus victory tokens, or returns ""."""
+    decks = {**calculated, **saved}
+    cur.execute("SELECT card_id, name, is_victory FROM cards WHERE card_id = ANY(%s);",
+                (list({card_id for deck in decks.values() for card_id in deck}),))
+    cards = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    cur.execute("""
+        SELECT player_id, SUM(quantity) FROM gameevents
+        WHERE game_id = %s AND action_type = 'VP_TOKEN' GROUP BY player_id;
+    """, (game_id,))
+    tokens = {row[0]: int(row[1]) for row in cur.fetchall()}
+    problems = []
+    for player_id, deck in sorted(decks.items()):
+        named = {cards[card_id][0]: quantity for card_id, quantity in deck.items()}
+        unknown = sorted(name for name, is_victory in (cards[card_id] for card_id in deck)
+                         if is_victory and name not in FIXED_VP and name not in VARIABLE_VP)
+        if unknown:
+            problems.append(f"  - {player_id}: not checked, because the value of {', '.join(unknown)} is not known")
+            continue
+        expected = score_deck(named) + tokens.get(player_id, 0)
+        if expected != scores[player_id]:
+            source = "saved final deck" if player_id in saved else "deck calculated from the log"
+            problems.append(f"  - {player_id}: reported {scores[player_id]} VP, but the {source} gives {score_deck(named)}"
+                            f" and recorded victory tokens add {tokens.get(player_id, 0)}, for {expected}")
+    if not problems:
+        return ""
+    return ("\nWARNING: the scores were recorded as reported, but these do not add up. Check the score, final deck and "
+            "victory tokens with the user:\n" + "\n".join(problems))
+
 def describe_decks(cur, decks: dict[str, dict[str, int]]) -> str:
     cur.execute("SELECT card_id, name FROM cards WHERE card_id = ANY(%s);",
                 (list({card_id for deck in decks.values() for card_id in deck}),))
@@ -1014,7 +1079,7 @@ def finish_game(game_id: str, winner_identifier: str | None,
     """Records reported final scores, placements and winner atomically.
 
     Supply every registered player in final_scores and placements, using names, aliases
-    or IDs as keys. Does not calculate scores, but rejects placements that contradict
+    or IDs as keys. Does not replace reported scores, but rejects placements that contradict
     them. On equal scores, the player with fewer turns places higher; with equal
     turns they share the placement. Extra turns (e.g. from Outpost) do not count. For a shared win, give each winner placement 1 and
     set winner_identifier to null. Turns are counted from the log; supply turns_taken,
@@ -1024,6 +1089,9 @@ def finish_game(game_id: str, winner_identifier: str | None,
     player has none saved, the result lists a deck calculated from the log, which is NOT
     saved: ask the user to confirm it, then call again with final_decks. Can be called
     again with complete corrected results; identical calls do not add rows.
+
+    Warns if a score differs from the player's final deck plus VP_TOKEN events. The score
+    is still recorded as reported, so ask the user which is right.
     """
     conn = get_db_connection()
     try:
@@ -1102,17 +1170,20 @@ def finish_game(game_id: str, winner_identifier: str | None,
             cur.execute("UPDATE games SET winner_id = %s, winning_score = %s WHERE game_id = %s;",
                         (winner_id, winning_score, game_id))
 
-            unconfirmed = ""
-            cur.execute("SELECT DISTINCT player_id FROM finaldeckcomposition WHERE game_id = %s;", (game_id,))
-            missing = roster - {row[0] for row in cur.fetchall()}
+            unconfirmed, calculated, saved = "", {}, {}
+            cur.execute("SELECT player_id, card_id, count FROM finaldeckcomposition WHERE game_id = %s;", (game_id,))
+            for player_id, card_id, quantity in cur.fetchall():
+                saved.setdefault(player_id, {})[card_id] = quantity
+            missing = roster - set(saved)
             if missing:
                 calculated = calculate_final_decks(cur, game_id, missing)
                 unconfirmed = ("\nNo final deck is saved for the players below. These are calculated from the log "
                                "and not saved; they miss anything unrecorded and cards received by passing. Confirm "
                                f"with the user, then call again with final_decks:\n{describe_decks(cur, calculated)}")
+            score_warning = check_scores(cur, game_id, scores, saved, calculated)
         conn.commit()
         result = f"winner {winner_id}" if winner_id else f"shared win for {', '.join(sorted(winners))}"
-        return f"Recorded final results for {game_id}: {result}, {winning_score} VP.{unconfirmed}"
+        return f"Recorded final results for {game_id}: {result}, {winning_score} VP.{score_warning}{unconfirmed}"
     except Exception as e:
         conn.rollback()
         return f"Failed to finish game: {e}"
