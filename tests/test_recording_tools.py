@@ -31,19 +31,28 @@ class RecordingTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def test_remove_one_exact_event(self):
-        self.cur.fetchall.return_value = [('(1,2)',)]
+        self.cur.fetchall.return_value = [(12,)]
         result = call('remove_game_event', 'G-520', 'Dad', 3, 'cleanup', 'Estate', 1)
         self.assertIn('Removed one CLEANUP', result)
-        self.assertEqual(self.cur.execute.call_args.args[1], ('(1,2)',))
+        self.assertEqual(self.cur.execute.call_args.args[1], (12,))
         self.conn.commit.assert_called_once()
 
     def test_remove_missing_or_ambiguous_does_not_delete(self):
-        for rows in ([], [('(1,2)',), ('(1,3)',)]):
+        for rows in ([], [(12,), (13,)]):
             with self.subTest(rows=rows):
                 self.cur.reset_mock()
                 self.cur.fetchall.return_value = rows
                 self.assertIn('No changes made', call('remove_game_event', 'G-520', 'Dad', 3, 'CLEANUP', 'Estate', 1))
                 self.assertFalse(any('DELETE' in c.args[0] for c in self.cur.execute.call_args_list))
+
+    def test_identical_events_are_listed_and_one_can_be_picked(self):
+        args = ('remove_game_event', 'G-520', 'Dad', 3, 'PLAY', 'Smithy', 1)
+        self.cur.fetchall.return_value = [(12,), (13,), (14,)]
+        self.assertIn('found 3 (12, 13, 14). Call again with the event_id', call(*args))
+        self.cur.fetchall.return_value = [(13,)]
+        self.assertIn('Removed one PLAY', call(*args, event_id=13))
+        self.assertEqual(self.cur.execute.call_args_list[-2].args[1][-1], 13)
+        self.assertEqual(self.cur.execute.call_args.args[1], (13,))
 
     def finish(self, scores=None, ranks=None):
         self.cur.fetchone.return_value = ('G-520',)
@@ -100,14 +109,16 @@ class RecordingTests(unittest.TestCase):
         self.conn.commit.assert_called_once()
 
     def test_turn_log_orders_by_sequence(self):
-        self.cur.fetchall.return_value = [
-            dict(player_id='Chris', active_player_id=active, extra_turn=0, action_type='PLAY', card_id='Smithy', quantity=1)
-            for active in (None, 'Dad')]
+        self.cur.fetchall.side_effect = [
+            [dict(event_id=event_id, player_id='P001', active_player_id=active, extra_turn=0, action_type='PLAY',
+                  card_name=card, quantity=1) for event_id, active, card in ((7, None, 'Smithy'), (8, 'P002', None))],
+            [('P001', 'Chris'), ('P002', 'Dad')]]
         result = call('get_turn_log', 'G-test', 3)
-        self.assertIn('ORDER BY event_id', self.cur.execute.call_args.args[0])
-        self.assertIn('PLAY: 1x Smithy', result)
-        self.assertIn('Player Chris, Turn 3:', result)
-        self.assertIn("Player Chris, Turn 3 (Dad's turn):", result)
+        self.assertIn('ORDER BY e.event_id', self.cur.execute.call_args_list[0].args[0])
+        self.assertIn('PLAY: 1x Smithy [7]', result)
+        self.assertIn('PLAY: 1x Nothing [8]', result)
+        self.assertIn('Player Chris (P001), Turn 3:', result)
+        self.assertIn("Player Chris (P001), Turn 3 (Dad (P002)'s turn):", result)
 
     def logged_actions(self):
         return [c.args[1][3] for c in self.cur.execute.call_args_list

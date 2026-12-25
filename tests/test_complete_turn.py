@@ -23,6 +23,9 @@ class FakeCursor:
             self.events.append((params[3], NAMES[params[4]], params[5]))
         elif sql.startswith('INSERT INTO turnstartinghands'):
             self.hand[NAMES[params[3]]] = params[4]
+        elif 'plus_coin > 0' in sql:
+            values = {'P021': 5, 'B029': 3, 'B028': 2, 'B027': 1}
+            self.rows = [(c, value) for c, value in values.items() if c in params[0]]
         elif 'is_treasure' in sql:
             self.rows = [(c,) for c in params[0] if CARDS[c][3]]
         elif 'SELECT cost_coin' in sql:
@@ -104,6 +107,12 @@ class CompleteTurnTests(unittest.TestCase):
         self.assertEqual(self.cur.events, [
             ('PLAY', 'Market', 1), ('DRAW', 'Estate', 1), ('PLAY', 'Gold', 1), ('PLAY', 'Copper', 1),
             ('BUY', 'Market', 1), ('CLEANUP', 'Copper', 2), ('CLEANUP', 'Estate', 1)])
+
+    def test_platinum_is_inferred_first(self):
+        result = self.turn({'Platinum': 1, 'Gold': 1, 'Copper': 3}, {}, {'Gold': 1})
+        self.assertIn('WARNING', result)
+        self.assertEqual(self.cur.events, [('PLAY', 'Platinum', 1), ('PLAY', 'Gold', 1), ('BUY', 'Gold', 1),
+                                           ('CLEANUP', 'Copper', 3)])
 
     def test_unlisted_treasures_without_a_buy_also_warn(self):
         result = self.turn({'Copper': 2, 'Estate': 3}, {}, {})

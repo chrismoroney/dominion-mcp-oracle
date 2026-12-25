@@ -1,9 +1,11 @@
 from fastmcp import FastMCP
 import psycopg2
+import psycopg2.extensions
 from psycopg2.extras import DictCursor
 import difflib
 import os
 import re
+import select
 from pydantic import BaseModel, Field
 
 # Initialize FastMCP Server
@@ -12,8 +14,33 @@ mcp = FastMCP("Dominion Oracle")
 # Securely grab your Neon connection string from environment variables
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+# Longest wait for any single database response, including connecting.
+DB_TIMEOUT_SECONDS = 30
+
+def wait_for_database(conn):
+    """Gives up on a silent connection; by default psycopg2 can wait on one for many minutes."""
+    while True:
+        state = conn.poll()
+        if state == psycopg2.extensions.POLL_OK:
+            return
+        reading = [conn] if state == psycopg2.extensions.POLL_READ else []
+        writing = [conn] if state == psycopg2.extensions.POLL_WRITE else []
+        if not any(select.select(reading, writing, [], DB_TIMEOUT_SECONDS)):
+            raise psycopg2.OperationalError(
+                f"The database did not respond within {DB_TIMEOUT_SECONDS} seconds. If this was a change, "
+                "check what was recorded before trying again.")
+
+psycopg2.extensions.set_wait_callback(wait_for_database)
+
+class OracleConnection(psycopg2.extensions.connection):
+    def rollback(self):
+        # A lost connection is already closed, and the database discards its open transaction.
+        # Rolling back would raise and hide the original error.
+        if not self.closed:
+            super().rollback()
+
 def get_db_connection():
-    return psycopg2.connect(DATABASE_URL, cursor_factory=DictCursor)
+    return psycopg2.connect(DATABASE_URL, cursor_factory=DictCursor, connection_factory=OracleConnection)
 
 def resolve_player_id(cur, player_identifier: str) -> str:
     """Helper to resolve identifiers (Name, Alias, or ID) using the player_aliases table."""
@@ -29,23 +56,33 @@ def resolve_player_id(cur, player_identifier: str) -> str:
     row = cur.fetchone()
     return row[0] if row else player_identifier
 
+def singular_forms(name: str) -> list[str]:
+    """Possible singulars of a plural card name, e.g. "Duchies" -> "Duchie", "Duchi", "Duchy"."""
+    endings = (("s", ""), ("es", ""), ("ies", "y"))
+    return [name[:-len(plural)] + singular for plural, singular in endings if name.lower().endswith(plural)]
+
 def resolve_card_id(cur, card_identifier: str) -> str:
     """Resolve an explicit coded ID first, otherwise an unambiguous card name.
+
+    Curly apostrophes, extra spaces and plurals ("Coppers") are accepted. An exact name
+    always wins, so "Nobles" is never read as a plural.
 
     Legacy rows with name-based IDs are never selected. Ambiguous names require
     an explicit card ID instead of silently choosing one expansion's card.
     """
-    identifier = card_identifier.strip()
+    identifier = " ".join(re.sub("[\u2018\u2019\u02bc`\u00b4]", "'", card_identifier).split())
     cur.execute("""
         SELECT card_id FROM cards
         WHERE card_id ~ '^[A-Za-z]+[0-9]+$' AND LOWER(card_id) = LOWER(%s);
     """, (identifier,))
     rows = cur.fetchall()
-    if not rows:
+    for names in ([identifier], singular_forms(identifier)):
+        if rows or not names:
+            break
         cur.execute("""
             SELECT card_id FROM cards
-            WHERE card_id ~ '^[A-Za-z]+[0-9]+$' AND LOWER(name) = LOWER(%s);
-        """, (identifier,))
+            WHERE card_id ~ '^[A-Za-z]+[0-9]+$' AND LOWER(name) = ANY(%s);
+        """, ([name.lower() for name in names],))
         rows = cur.fetchall()
     if not rows:
         raise ValueError(f"Card '{identifier}' has no registered coded ID. Register it with its official ID; do not invent one.")
@@ -77,7 +114,11 @@ def check_turn(cur, game_id: str, player_identifier: str, turn_number: int, corr
     """
     if turn_number < 1:
         raise ValueError(f"Turn number must be 1 or higher, got {turn_number}.")
-    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"{game_id}:{turn_number}",))
+    # The timeout makes the database drop our session, and this lock, if we lose the connection.
+    # Otherwise the lock could outlive us and block a retry.
+    cur.execute("""
+        SELECT set_config('idle_in_transaction_session_timeout', %s, true), pg_advisory_xact_lock(hashtext(%s));
+    """, (f"{DB_TIMEOUT_SECONDS}s", f"{game_id}:{turn_number}"))
     cur.execute("""
         SELECT g.winning_score, gp.player_id FROM games g
         LEFT JOIN gameplayers gp ON gp.game_id = g.game_id
@@ -331,15 +372,24 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
 
     This is the recording order, which matches play order only if events were
     logged as they happened. Corrections added later appear after earlier events.
+    The number in brackets is the event_id, which remove_game_event accepts.
     """
     conn = get_db_connection()
-    cur = conn.cursor()
-    query = "SELECT player_id, active_player_id, extra_turn, action_type, card_id, quantity FROM gameevents WHERE game_id = %s AND turn_number = %s ORDER BY event_id;"
-    cur.execute(query, (game_id, turn_number))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT e.event_id, e.player_id, e.active_player_id, e.extra_turn, e.action_type, e.quantity,
+                       COALESCE(c.name, e.card_id) AS card_name
+                FROM gameevents e LEFT JOIN cards c ON c.card_id = e.card_id
+                WHERE e.game_id = %s AND e.turn_number = %s ORDER BY e.event_id;
+            """, (game_id, turn_number))
+            rows = cur.fetchall()
+            cur.execute("SELECT player_id, first_name FROM players WHERE player_id = ANY(%s);",
+                        (list({row[key] for row in rows for key in ('player_id', 'active_player_id')} - {None}),))
+            names = {player_id: f"{first_name} ({player_id})" for player_id, first_name in cur.fetchall()}
+    finally:
+        conn.close()
+
     if not rows:
         return f"No events found for {game_id} on Turn {turn_number}."
         
@@ -350,9 +400,9 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
         context = (row['player_id'], row['active_player_id'], row['extra_turn'])
         if context != current:
             current = context
-            log_output += f"\nPlayer {row['player_id']}, {describe_turn(turn_number, *context)}:\n"
-        card_name = row['card_id'] if row['card_id'] else "Nothing"
-        log_output += f"  - {row['action_type']}: {row['quantity']}x {card_name}\n"
+            player, active = (names.get(player_id, player_id) for player_id in context[:2])
+            log_output += f"\nPlayer {player}, {describe_turn(turn_number, player, active, row['extra_turn'])}:\n"
+        log_output += f"  - {row['action_type']}: {row['quantity']}x {row['card_name'] or 'Nothing'} [{row['event_id']}]\n"
     return log_output
 
 # ==========================================
@@ -361,7 +411,11 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
 
 def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, int],
                     bought: dict[str, int]) -> dict[str, int]:
-    """Guesses the fewest basic Treasures that pay for the buys. All keys are card IDs."""
+    """Guesses the fewest Treasures that pay for the buys. All keys are card IDs.
+
+    Considers every available Treasure worth a fixed amount, highest first. Treasures with
+    a variable value, such as Bank, have plus_coin 0 and are never guessed.
+    """
     def card_value(card_id, column):
         cur.execute(f"SELECT {column} FROM cards WHERE card_id = %s;", (card_id,))
         row = cur.fetchone()
@@ -370,11 +424,14 @@ def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, in
     needed = sum(card_value(card_id, 'cost_coin') * qty for card_id, qty in bought.items() if qty > 0)
     needed -= sum(card_value(card_id, 'plus_coin') * qty for card_id, qty in played_actions.items() if qty > 0)
 
+    cur.execute("""
+        SELECT card_id, plus_coin FROM cards WHERE is_treasure AND plus_coin > 0 AND card_id = ANY(%s)
+        ORDER BY plus_coin DESC, card_id;
+    """, (list(available),))
     used = {}
-    for name, value in (("Gold", 3), ("Silver", 2), ("Copper", 1)):
+    for card_id, value in cur.fetchall():
         if needed <= 0:
             break
-        card_id = resolve_card_id(cur, name)
         quantity = min(available.get(card_id, 0), (needed + value - 1) // value)
         if quantity > 0:
             used[card_id] = quantity
@@ -668,8 +725,8 @@ def start_smart_game(player_names: list[str], expansion_set: str = "Base 2E", no
 @mcp.tool()
 def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
     """Logs the 10 Kingdom cards using strict card_id validation."""
+    conn = get_db_connection()
     try:
-        conn = get_db_connection()
         with conn.cursor() as cur:
             for card_name in kingdom_cards:
                 valid_id = resolve_card_id(cur, card_name)
@@ -677,9 +734,10 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str]) -> str:
         conn.commit()
         return f"Successfully logged {len(kingdom_cards)} kingdom cards for {game_id}."
     except Exception as e:
+        conn.rollback()
         return f"Error: {e}"
     finally:
-        if conn: conn.close()
+        conn.close()
 
 @mcp.tool()
 def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, hand: dict[str, int],
@@ -777,32 +835,37 @@ def register_cards(cards: dict[str, str], expansion_set: str) -> str:
 @mcp.tool()
 def remove_game_event(game_id: str, player_identifier: str, turn_number: int,
                       action_type: str, card_identifier: str, quantity: int,
-                      extra_turn: int | None = None) -> str:
+                      extra_turn: int | None = None, event_id: int | None = None) -> str:
     """Removes one incorrectly recorded event matching all supplied fields exactly.
 
     Inspect get_turn_log first. Use only to correct a reported recording mistake,
     never to enforce game rules. Refuses ambiguous matches; does not change hands
     or other events. Set extra_turn (0 for the normal turn) if the same event exists on
-    both a normal and an extra turn. This permanently removes the row (no audit history).
+    both a normal and an extra turn. If several identical events match, nothing is removed;
+    pass event_id, the number in brackets in get_turn_log, to pick one (e.g. one of King's
+    Court's three plays). The other fields must still match that event. This permanently
+    removes the row (no audit history).
     """
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             player_id = resolve_player_id(cur, player_identifier)
             card_id = resolve_card_id(cur, card_identifier)
-            # ctid is used only within this locked transaction, never as a public ID.
             cur.execute("""
-                SELECT ctid::text FROM gameevents
+                SELECT event_id FROM gameevents
                 WHERE game_id = %s AND player_id = %s AND turn_number = %s
                   AND action_type = %s AND card_id = %s AND quantity = %s
-                  AND extra_turn = COALESCE(%s, extra_turn)
-                FOR UPDATE;
-            """, (game_id, player_id, turn_number, action_type.strip().upper(), card_id, quantity, extra_turn))
-            matches = cur.fetchall()
+                  AND extra_turn = COALESCE(%s, extra_turn) AND event_id = COALESCE(%s, event_id)
+                ORDER BY event_id FOR UPDATE;
+            """, (game_id, player_id, turn_number, action_type.strip().upper(), card_id, quantity,
+                  extra_turn, event_id))
+            matches = [row[0] for row in cur.fetchall()]
             if len(matches) != 1:
                 conn.rollback()
-                return f"No changes made: expected one matching event, found {len(matches)}."
-            cur.execute("DELETE FROM gameevents WHERE ctid = %s::tid;", (matches[0][0],))
+                which = (f" ({', '.join(map(str, matches))}). Call again with the event_id of the one to remove"
+                         if matches else "")
+                return f"No changes made: expected one matching event, found {len(matches)}{which}."
+            cur.execute("DELETE FROM gameevents WHERE event_id = %s;", (matches[0],))
             if cur.rowcount != 1:
                 raise ValueError("Event changed before removal; retry after inspecting the log.")
         conn.commit()
@@ -893,7 +956,11 @@ def finish_game(game_id: str, winner_identifier: str | None,
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT game_id FROM games WHERE game_id = %s FOR UPDATE;", (game_id,))
+            # As in check_turn, do not leave the game locked if the connection is lost.
+            cur.execute("""
+                SELECT game_id, set_config('idle_in_transaction_session_timeout', %s, true)
+                FROM games WHERE game_id = %s FOR UPDATE;
+            """, (f"{DB_TIMEOUT_SECONDS}s", game_id))
             if not cur.fetchone():
                 raise ValueError(f"Game {game_id} was not found.")
             cur.execute("SELECT player_id FROM gameplayers WHERE game_id = %s FOR UPDATE;", (game_id,))
