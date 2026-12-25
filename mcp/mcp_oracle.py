@@ -105,19 +105,24 @@ def normalize_action(action_type: str) -> str:
 FROM_ZONES = ("HAND", "DECK", "DISCARD", "IN_PLAY", "SUPPLY", "NON_SUPPLY", "TRASH", "SET_ASIDE")
 ZONE_ALIASES = {"DISCARD_PILE": "DISCARD", "DRAW_PILE": "DECK", "PLAY": "IN_PLAY", "MAT": "SET_ASIDE"}
 
-def normalize_zone(from_zone: str | None) -> str | None:
-    """Returns the canonical place a card came from, or None if it was not given."""
-    if from_zone is None:
+TO_ZONES = ("HAND", "DECK_TOP", "DECK_BOTTOM", "DISCARD", "IN_PLAY", "SET_ASIDE")
+TO_ZONE_ALIASES = {**ZONE_ALIASES, "DECK": "DECK_TOP", "DRAW_PILE": "DECK_TOP", "TOP_OF_DECK": "DECK_TOP",
+                   "BOTTOM_OF_DECK": "DECK_BOTTOM"}
+
+def normalize_zone(value: str | None, field: str = "from_zone") -> str | None:
+    """Returns the canonical from_zone or to_zone, or None if it was not given."""
+    if value is None:
         return None
-    zone = re.sub(r"[\s-]+", "_", from_zone.strip().upper())
-    zone = ZONE_ALIASES.get(zone, zone)
-    if zone not in FROM_ZONES:
-        raise ValueError(f"Unknown from_zone '{from_zone}'. Use one of: {', '.join(FROM_ZONES)}, or leave it out.")
+    zones, aliases = (TO_ZONES, TO_ZONE_ALIASES) if field == "to_zone" else (FROM_ZONES, ZONE_ALIASES)
+    zone = re.sub(r"[\s-]+", "_", value.strip().upper())
+    zone = aliases.get(zone, zone)
+    if zone not in zones:
+        raise ValueError(f"Unknown {field} '{value}'. Use one of: {', '.join(zones)}, or leave it out.")
     return zone
 
-def describe_origin(from_zone: str | None, cause: str | None) -> str:
-    """e.g. " (from hand, because of Throne Room)", or "" if neither was recorded."""
-    details = [f"from {from_zone.lower().replace('_', ' ')}"] if from_zone else []
+def describe_origin(from_zone: str | None, to_zone: str | None, cause: str | None) -> str:
+    """e.g. " (from supply, to hand, because of Artisan)", or "" if nothing was recorded."""
+    details = [f"{word} {zone.lower().replace('_', ' ')}" for word, zone in (("from", from_zone), ("to", to_zone)) if zone]
     if cause:
         details.append(f"because of {cause}")
     return f" ({', '.join(details)})" if details else ""
@@ -181,15 +186,16 @@ def check_extra_turn(extra_turn: int) -> None:
         raise ValueError(f"extra_turn must be 0 (normal turn) or higher, got {extra_turn}.")
 
 def insert_events(cur, game_id: str, player_id: str, turn_number: int,
-                  events: list[tuple[str, str, int, str | None, str | None]], repeat: bool,
+                  events: list[tuple[str, str, int, str | None, str | None, str | None]], repeat: bool,
                   active_player_id: str, extra_turn: int) -> None:
-    """Inserts (action, card_id, quantity, from_zone, cause_card_id) events in order.
+    """Inserts (action, card_id, quantity, from_zone, cause_card_id, to_zone) events in order.
 
     Refuses an immediate resend.
     """
     if not repeat:
         cur.execute("""
-            SELECT player_id, action_type, card_id, quantity, from_zone, cause_card_id, active_player_id, extra_turn
+            SELECT player_id, action_type, card_id, quantity, from_zone, cause_card_id, to_zone,
+                   active_player_id, extra_turn
             FROM gameevents
             WHERE game_id = %s AND turn_number = %s ORDER BY event_id DESC LIMIT %s;
         """, (game_id, turn_number, len(events)))
@@ -197,13 +203,13 @@ def insert_events(cur, game_id: str, player_id: str, turn_number: int,
         if latest == [(player_id, *event, active_player_id, extra_turn) for event in events]:
             raise ValueError("The latest events recorded for this turn are identical, so this looks like a "
                              "resend. If it really happened again, call again with repeat=True.")
-    for action, card_id, quantity, from_zone, cause_card_id in events:
+    for action, card_id, quantity, from_zone, cause_card_id, to_zone in events:
         cur.execute("""
             INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity,
-                                    active_player_id, extra_turn, from_zone, cause_card_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                                    active_player_id, extra_turn, from_zone, cause_card_id, to_zone)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """, (game_id, player_id, turn_number, action, card_id, quantity, active_player_id, extra_turn,
-              from_zone, cause_card_id))
+              from_zone, cause_card_id, to_zone))
 
 def describe_turn(turn_number: int, player_id: str, active_player_id: str | None, extra_turn: int) -> str:
     """e.g. "Turn 3" or "Turn 3 (extra turn 1, P002's turn)"."""
@@ -448,6 +454,8 @@ class RecordedEvent(BaseModel):
     quantity: int = Field(gt=0)
     from_zone: str | None = Field(default=None, description=(
         f"Where the card came from, one of: {', '.join(FROM_ZONES)}. Only if the user said so or it is clear."))
+    to_zone: str | None = Field(default=None, description=(
+        f"Where the card ended up, one of: {', '.join(TO_ZONES)}. Only when it is unusual, e.g. gained to HAND."))
     cause: str | None = Field(default=None, description=(
         "The card, Event, Trait or Prophecy that caused this, e.g. Witch for a Curse gained. Only if known."))
 
@@ -465,7 +473,8 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT e.event_id, e.player_id, e.active_player_id, e.extra_turn, e.action_type, e.quantity,
-                       COALESCE(c.name, e.card_id) AS card_name, e.from_zone, cause.name AS cause_name
+                       COALESCE(c.name, e.card_id) AS card_name, e.from_zone, e.to_zone,
+                       cause.name AS cause_name
                 FROM gameevents e LEFT JOIN cards c ON c.card_id = e.card_id
                 LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
                 WHERE e.game_id = %s AND e.turn_number = %s ORDER BY e.event_id;
@@ -489,7 +498,7 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
             current = context
             player, active = (names.get(player_id, player_id) for player_id in context[:2])
             log_output += f"\nPlayer {player}, {describe_turn(turn_number, player, active, row['extra_turn'])}:\n"
-        origin = describe_origin(row['from_zone'], row['cause_name'])
+        origin = describe_origin(row['from_zone'], row['to_zone'], row['cause_name'])
         log_output += (f"  - {row['action_type']}: {row['quantity']}x {row['card_name'] or 'Nothing'}{origin} "
                        f"[{row['event_id']}]\n")
     return log_output
@@ -649,7 +658,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
 def log_game_event(game_id: str, player_identifier: str, turn_number: int, action_type: str,
                    card_identifier: str, quantity: int, repeat: bool = False,
                    correction: bool = False, active_player: str | None = None,
-                   extra_turn: int = 0, from_zone: str | None = None, cause: str | None = None) -> str:
+                   extra_turn: int = 0, from_zone: str | None = None, cause: str | None = None,
+                   to_zone: str | None = None) -> str:
     """Logs an individual discrete game action (e.g. out-of-turn DISCARD events).
 
     action_type is one of PLAY, DRAW, BUY, GAIN, TRASH, DISCARD, REVEAL, CLEANUP,
@@ -670,11 +680,16 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     comes from NON_SUPPLY. TRASH from SUPPLY means the player never gained the card (Lurker);
     if it was gained and then trashed (Watchtower), record GAIN, then TRASH from DISCARD.
     The cause can be a card played on an earlier turn or by another player.
+
+    to_zone is where the card ended up (HAND, DECK_TOP, DECK_BOTTOM, DISCARD, IN_PLAY or
+    SET_ASIDE). Give it only when that is unusual and known, e.g. a card gained to HAND
+    because of Artisan. For a card put on the bottom of the deck, record TOPDECK to DECK_BOTTOM.
     """
     conn = get_db_connection()
     cur = conn.cursor()
     try:
         action, zone = normalize_action(action_type), normalize_zone(from_zone)
+        destination = normalize_zone(to_zone, "to_zone")
         check_quantities("Event", {card_identifier: quantity}, minimum=1)
         check_extra_turn(extra_turn)
         player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
@@ -682,8 +697,8 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
         card_id = resolve_card_id(cur, card_identifier)
         check_platinum_colony(cur, game_id, [card_id])
         cause_id = resolve_card_id(cur, cause) if cause else None
-        insert_events(cur, game_id, player_id, turn_number, [(action, card_id, quantity, zone, cause_id)], repeat,
-                      active_id, extra_turn)
+        insert_events(cur, game_id, player_id, turn_number, [(action, card_id, quantity, zone, cause_id, destination)],
+                      repeat, active_id, extra_turn)
         conn.commit()
         return f"Successfully logged {action} for {player_id}, {describe_turn(turn_number, player_id, active_id, extra_turn)}."
     except Exception as e:
@@ -712,12 +727,14 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     player whose turn it was, and use that turn's turn_number and extra_turn. Omit it for
     a player's own turn. extra_turn is 0 normally, 1 for an extra turn taken after it.
 
-    Each event can also have from_zone and cause. Both are optional: give them only if the
+    Each event can also have from_zone, to_zone and cause. All are optional: give them only if the
     user said so or it is clear, and do not ask for them. For Throne Room on Smithy, record
     PLAY Smithy from HAND and later PLAY Smithy from IN_PLAY, both with cause Throne Room.
     Split cards that came from different places into separate events. Loot comes from
     NON_SUPPLY. TRASH from SUPPLY means the player never gained the card (Lurker); if it was
     gained and then trashed (Watchtower), record GAIN, then TRASH from DISCARD.
+    Give to_zone only when a card ends up somewhere unusual, e.g. GAIN to HAND because of
+    Artisan. For a card put on the bottom of the deck, record TOPDECK to DECK_BOTTOM.
     """
     if not events:
         return "No events supplied; nothing recorded."
@@ -727,11 +744,12 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
             check_extra_turn(extra_turn)
             actions = [normalize_action(event.action_type) for event in events]
             zones = [normalize_zone(event.from_zone) for event in events]
+            destinations = [normalize_zone(event.to_zone, "to_zone") for event in events]
             player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
             active_id = check_turn(cur, game_id, active_player, turn_number, correction) if active_player else player_id
             prepared = [(action, resolve_card_id(cur, event.card_identifier), event.quantity, zone,
-                         resolve_card_id(cur, event.cause) if event.cause else None)
-                        for action, zone, event in zip(actions, zones, events)]
+                         resolve_card_id(cur, event.cause) if event.cause else None, destination)
+                        for action, zone, destination, event in zip(actions, zones, destinations, events)]
             check_platinum_colony(cur, game_id, [card_id for _, card_id, *_ in prepared])
             insert_events(cur, game_id, player_id, turn_number, prepared, repeat, active_id, extra_turn)
         conn.commit()

@@ -143,6 +143,20 @@ player's deck. If a card was gained and then trashed (Watchtower), record a `GAI
 `TRASH` from `DISCARD`. `get_card_effects(player_identifier, cause)` counts what a player's cards caused
 on their own turns.
 
+### Where cards ended up
+
+These need `migrations/004_card_destination.sql`, applied after 003 and before restarting
+Claude Desktop with the updated server (the previous server also works with it applied):
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/004_card_destination.sql
+```
+
+The same tools accept an optional `to_zone`: `HAND`, `DECK_TOP`, `DECK_BOTTOM`, `DISCARD`,
+`IN_PLAY` or `SET_ASIDE`. Use it when a card ends up somewhere unusual, such as gained to
+hand. Blank means not recorded. For a card put on the bottom of the deck, record `TOPDECK`
+to `DECK_BOTTOM`.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in

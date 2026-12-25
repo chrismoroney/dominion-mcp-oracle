@@ -154,6 +154,23 @@ class DatabaseTests(unittest.TestCase):
         self.assertRegex(log, r'PLAY: 1x Throne Room \[')
         self.assertIn('PLAY: 1x Smithy (from in play, because of Throne Room) [', log)
 
+    def test_destinations(self):
+        def gain(**details):
+            return oracle.RecordedEvent(action_type='GAIN', card_identifier='Silver', quantity=1, **details)
+        self.assertIn('Recorded 2', call('log_ordered_events', 'G-1', 'Alice', 1, [gain(to_zone='hand', cause='Smithy'), gain()]))
+        self.assertIn('Successfully', self.event('Alice', 'GAIN', 'Silver', from_zone='SUPPLY', to_zone='top of deck'))
+        self.assertIn('Successfully', self.event('Alice', 'GAIN', 'Silver', from_zone='SUPPLY', to_zone='deck bottom'))
+        self.assertIn('resend', self.event('Alice', 'GAIN', 'Silver', from_zone='SUPPLY', to_zone='DECK_BOTTOM'))
+        self.assertEqual([row[0] for row in self.run_sql('SELECT to_zone FROM gameevents ORDER BY event_id')],
+                         ['HAND', None, 'DECK_TOP', 'DECK_BOTTOM'])
+        log = call('get_turn_log', 'G-1', 1)
+        self.assertIn('GAIN: 1x Silver (to hand, because of Smithy) [', log)
+        self.assertIn('GAIN: 1x Silver (from supply, to deck bottom) [', log)
+        self.assertIn("Unknown to_zone 'supply'", self.event('Alice', 'GAIN', 'Silver', to_zone='supply'))
+        with self.assertRaises(psycopg2.IntegrityError):
+            self.run_sql("UPDATE gameevents SET to_zone = 'SUPPLY'")
+        self.assertIn('- P001: 7 Copper, 4 Silver, 3 Estate', self.finish())
+
     def test_bad_origins_save_nothing(self):
         self.assertIn("Unknown from_zone 'pocket'", self.event('Alice', 'PLAY', 'Smithy', from_zone='pocket'))
         self.assertIn('Failed', self.event('Alice', 'PLAY', 'Smithy', cause='Thrown Rune'))
