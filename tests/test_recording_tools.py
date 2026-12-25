@@ -114,7 +114,7 @@ class RecordingTests(unittest.TestCase):
     def test_turn_log_orders_by_sequence(self):
         self.cur.fetchall.side_effect = [
             [dict(event_id=event_id, player_id='P001', active_player_id=active, extra_turn=0, action_type='PLAY',
-                  card_name=card, quantity=1, from_zone=None, cause_name=None) for event_id, active, card in ((7, None, 'Smithy'), (8, 'P002', None))],
+                  card_name=card, quantity=1, from_zone=None, to_zone=None, cause_name=None) for event_id, active, card in ((7, None, 'Smithy'), (8, 'P002', None))],
             [('P001', 'Chris'), ('P002', 'Dad')]]
         result = call('get_turn_log', 'G-test', 3)
         self.assertIn('ORDER BY e.event_id', self.cur.execute.call_args_list[0].args[0])

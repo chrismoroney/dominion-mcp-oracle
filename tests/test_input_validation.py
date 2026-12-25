@@ -28,8 +28,8 @@ class FakeCursor:
         elif "name IN ('Platinum', 'Colony')" in sql:
             self.rows = []
         elif 'ORDER BY event_id DESC' in sql:
-            turn = [(p, a, c, q, zone, cause, active, extra)
-                    for g, p, t, a, c, q, active, extra, zone, cause in self.events if (g, t) == params[:2]]
+            turn = [(p, a, c, q, zone, cause, to, active, extra)
+                    for g, p, t, a, c, q, active, extra, zone, cause, to in self.events if (g, t) == params[:2]]
             self.rows = turn[::-1][:params[2]]
         elif 'pg_advisory_xact_lock' in sql or 'is_treasure' in sql:
             self.rows = []
@@ -118,7 +118,7 @@ class InputValidationTests(unittest.TestCase):
     def test_event_on_another_players_turn(self):
         self.assertIn("Turn 1 (extra turn 1, Bob's turn)",
                       self.log(action='GAIN', card='Curse', active_player='Bob', extra_turn=1))
-        self.assertEqual(self.cur.events, [('G-1', 'Alice', 1, 'GAIN', 'Curse', 1, 'Bob', 1, None, None)])
+        self.assertEqual(self.cur.events, [('G-1', 'Alice', 1, 'GAIN', 'Curse', 1, 'Bob', 1, None, None, None)])
         self.assertIn("Bob's turn", call('log_ordered_events', 'G-1', 'Alice', 1, [event('DISCARD')],
                                          active_player='Bob'))
         self.assertEqual(self.cur.events[-1][6:8], ('Bob', 0))
