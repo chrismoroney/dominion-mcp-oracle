@@ -143,9 +143,12 @@ class FinishConsistencyTests(unittest.TestCase):
     def finish(self, scores, ranks, winner='Alice'):
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
-        cur.fetchall.return_value = [(name,) for name in scores]
+        # Every player already has a saved deck, so none are calculated here.
+        cur.fetchall.side_effect = lambda: [(name, 'Copper', 7) if 'FROM finaldeck' in cur.execute.call_args.args[0]
+                                            else (name,) for name in scores]
         with patch.object(oracle, 'get_db_connection', return_value=conn), \
                 patch.object(oracle, 'count_recorded_turns', return_value={}), \
+                patch.object(oracle, 'check_scores', return_value=''), \
                 patch.object(oracle, 'resolve_player_id', side_effect=lambda cur, name: name):
             return call('finish_game', 'G-1', winner, scores, ranks), conn
 

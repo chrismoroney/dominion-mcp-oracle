@@ -37,15 +37,17 @@ class FakeCursor:
             self.decks.pop(params[1], None)
         elif sql.startswith('INSERT INTO finaldeck'):
             self.decks.setdefault(params[1], {})[params[2]] = params[3]
-        elif 'DISTINCT player_id FROM finaldeck' in sql:
-            self.rows = [(player,) for player in self.decks]
+        elif 'FROM finaldeck' in sql:
+            self.rows = [(player, card, count) for player, deck in self.decks.items() for card, count in deck.items()]
+        elif 'VP_TOKEN' in sql:
+            self.rows = []
         elif "name IN ('Platinum', 'Colony')" in sql:
             self.rows = []
         elif 'FROM gameevents' in sql:
             assert "c.rules_text IS DISTINCT FROM 'Event'" in sql  # Events never enter a deck
             self.rows = list(self.changes)
         elif 'FROM cards' in sql:
-            self.rows = []
+            self.rows = [(name, name, name in ('Estate', 'Duchy', 'Province')) for name in params[0]]
         else:
             raise AssertionError(f'Unexpected SQL: {sql}')
 
@@ -113,11 +115,21 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(self.cur.decks, {'Alice': {'Copper': 7, 'Gold': 2}})
         self.assertIn('not saved', result)
         self.assertIn('- Bob: 7 Copper, 2 Silver', result)
-        self.assertNotIn('- Alice', result)
+        self.assertNotIn('- Alice', result.split('No final deck is saved')[1])
 
     def test_bad_decks_rejected(self):
         self.assert_rejected(self.finish('Alice', (31, 30), (1, 2), final_decks={'Cat': {'Copper': 1}}), 'not a player')
         self.assert_rejected(self.finish('Alice', (31, 30), (1, 2), final_decks={'Bob': {'Copper': 0}}), 'at least 1')
+
+
+class ScoreDeckTests(unittest.TestCase):
+    def test_deck_points(self):
+        for deck, points in (({'Copper': 7, 'Estate': 3}, 3), ({'Province': 4, 'Duchy': 2, 'Curse': 3}, 27),
+                             ({'Colony': 2, 'Harem': 1, 'Nobles': 1, 'Island': 1, 'Mill': 1}, 27),
+                             ({'Gardens': 3, 'Copper': 26}, 6), ({'Gardens': 3, 'Copper': 27}, 9),
+                             ({'Duke': 2, 'Duchy': 3}, 15), ({'Duke': 2}, 0)):
+            with self.subTest(deck=deck):
+                self.assertEqual(oracle.score_deck(deck), points)
 
 
 class ClearDbTests(unittest.TestCase):

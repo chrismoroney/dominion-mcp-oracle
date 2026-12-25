@@ -222,6 +222,16 @@ it was not recorded.
 - `get_game_notes` shows the setting. `set_kingdom_cards` refuses both cards, since they are
   not Kingdom cards.
 
+## Kingdom and score checks
+
+- `set_kingdom_cards` refuses basic cards, Loot and repeats. It warns, but still saves, if the
+  game does not have 10 Kingdom cards. Events, Traits and Prophecies are listed with the
+  Kingdom but not counted. It adds to what is recorded; `replace=True` corrects the list.
+- `finish_game` warns if a score differs from the player's final deck plus `VP_TOKEN` events.
+  It uses the saved deck, or one calculated from the log. The reported score is always kept.
+- Card values are in `FIXED_VP` and `score_deck` in `mcp/mcp_oracle.py`. When adding an
+  expansion, add its Victory cards there. Until then, decks holding them are not checked.
+
 ## Starting games with unrecognized players
 
 `start_smart_game` no longer registers unknown names automatically, because a typo
