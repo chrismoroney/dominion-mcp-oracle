@@ -249,6 +249,24 @@ class DatabaseTests(unittest.TestCase):
         self.assertNotIn('Still in play', third)
         self.assertIn('- P001: 7 Copper, 1 Gold, 3 Estate', self.finish())
 
+    def test_cards_left_in_play_ignores_older_turns(self):
+        self.add_cards('Wharf', 'Pirate')
+        self.event('Alice', 'STAY_IN_PLAY', 'Wharf')
+        self.event('Alice', 'STAY_IN_PLAY', 'Pirate', turn=4, active_player='Bob')
+        self.event('Alice', 'BUY', 'Gold', turn=5)
+        log = call('get_turn_log', 'G-1', 5)
+        self.assertIn('Turn 5: 1x Pirate\n', log)
+        self.assertNotIn('Wharf', log)
+
+    def test_one_sided_pass_is_refused(self):
+        for action in ('PASS', 'receive'):
+            self.assertIn('Use log_masquerade', self.event('Alice', action, 'Estate'))
+            batch = [oracle.RecordedEvent(action_type=kind, card_identifier='Estate', quantity=1) for kind in ('PLAY', action)]
+            self.assertIn('Use log_masquerade', call('log_ordered_events', 'G-1', 'Alice', 1, batch))
+        self.assertEqual(self.events(), [])
+        self.assertIn('Successfully', self.event('Alice', 'PASS', 'Estate', correction=True))
+        self.assertIn('Successfully', self.event('Bob', 'RECEIVE', 'Estate', active_player='Alice', correction=True))
+
     def test_mats_still_belong_to_the_player(self):
         self.add_cards('Island', victory=True)
         self.event('Alice', 'GAIN', 'Island')
@@ -259,13 +277,16 @@ class DatabaseTests(unittest.TestCase):
         self.assertNotIn('WARNING', result)
 
     def test_card_effects_on_other_players_turns(self):
-        self.add_cards('Monkey', 'Corsair', 'Blockade')
+        self.add_cards('Monkey', 'Corsair', 'Blockade', 'Moat')
+        self.event('Bob', 'REVEAL', 'Moat', active_player='Alice', cause='Moat')
         self.event('Bob', 'DRAW', 'Copper', active_player='Alice', cause='Monkey')
         self.event('Alice', 'TRASH', 'Gold', cause='Corsair')
         self.event('Alice', 'GAIN', 'Curse', cause='Blockade')
         self.event('Alice', 'GAIN', 'Silver', to_zone='SET_ASIDE', cause='Blockade')
         alice, bob = call('get_card_effects', 'Alice'), call('get_card_effects', 'Bob')
         self.assertNotIn('Monkey', alice)
+        self.assertNotIn('Moat', alice)
+        self.assertIn('Moat:\n  - self: REVEAL 1x Moat', bob)
         self.assertIn("Corsair:\n  - self, from an opponent's copy: TRASH 1x Gold", alice)
         self.assertIn("self, from an opponent's copy: GAIN 1x Curse", alice)
         self.assertIn('  - self: GAIN 1x Silver', alice)
