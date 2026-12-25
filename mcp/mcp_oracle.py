@@ -151,6 +151,173 @@ def get_player_stats(player_identifier: str) -> str:
     win_rate = (row['wins'] / row['games_played']) * 100
     return f"Player {actual_player_id} Stats:\n- Games Played: {row['games_played']}\n- Wins: {row['wins']} ({win_rate:.1f}% Win Rate)\n- Avg Score: {format(row['avg_score'], '.1f') if row['avg_score'] is not None else 'unknown'} VP"
 
+SMALL_SAMPLE = 5  # Fewer games than this is flagged as too few to rely on.
+
+# Shares of Action cards among the Actions and Treasures a player added to their deck.
+BIG_MONEY_MAX_ACTION_SHARE = 0.25
+ENGINE_MIN_ACTION_SHARE = 0.6
+MIN_CARDS_FOR_STRATEGY = 5
+
+def rate(part: int, whole: int) -> str:
+    return f"{part} of {whole} ({part / whole:.0%})" if whole else "no games"
+
+def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -> list:
+    """Per Kingdom card: games it was available, games bought, copies bought, and wins.
+
+    One "game" is one player in one game. Games where the player has no recorded BUY are
+    left out, since an unlogged game would look like a choice not to buy.
+    """
+    cur.execute("""
+        WITH bought AS (
+            SELECT game_id, player_id, card_id, SUM(quantity) AS copies
+            FROM gameevents WHERE action_type = 'BUY' AND quantity > 0
+            GROUP BY game_id, player_id, card_id
+        ), played AS (
+            SELECT gp.game_id, gp.player_id, gp.placement = 1 AS won
+            FROM gameplayers gp JOIN games g ON g.game_id = gp.game_id
+            WHERE (%(player_id)s::text IS NULL OR gp.player_id = %(player_id)s)
+              AND (%(include_unfinished)s OR g.winning_score IS NOT NULL)
+              AND EXISTS (SELECT 1 FROM bought b WHERE b.game_id = gp.game_id AND b.player_id = gp.player_id)
+        )
+        SELECT c.name,
+               COUNT(*) AS available,
+               COUNT(b.copies) AS bought_in,
+               COALESCE(SUM(b.copies), 0) AS copies,
+               COUNT(*) FILTER (WHERE p.won AND b.copies IS NOT NULL) AS wins_with,
+               COUNT(*) FILTER (WHERE p.won AND b.copies IS NULL) AS wins_without
+        FROM played p
+        JOIN gamekingdomcards k ON k.game_id = p.game_id
+        JOIN cards c ON c.card_id = k.card_id
+        LEFT JOIN bought b ON b.game_id = p.game_id AND b.player_id = p.player_id AND b.card_id = k.card_id
+        GROUP BY c.card_id, c.name;
+    """, {'player_id': player_id, 'include_unfinished': include_unfinished})
+    return cur.fetchall()
+
+def classify_strategy(actions: int, treasures: int) -> str:
+    """Labels a game by the Actions and Treasures the player bought or gained."""
+    if actions + treasures < MIN_CARDS_FOR_STRATEGY:
+        return "Too few cards recorded"
+    share = actions / (actions + treasures)
+    if share <= BIG_MONEY_MAX_ACTION_SHARE:
+        return "Big Money"
+    return "Engine" if share >= ENGINE_MIN_ACTION_SHARE else "Mixed"
+
+def run_analysis(player_identifier: str | None, analyze) -> str:
+    """Calls analyze(cur, player_id) on a read-only connection."""
+    conn = get_db_connection()
+    try:
+        conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            player_id = None
+            if player_identifier is not None:
+                player_id = find_registered_player(cur, player_identifier.strip())
+                if player_id is None:
+                    return f"No registered player matches '{player_identifier}'."
+            return analyze(cur, player_id)
+    except Exception as e:
+        return f"Analysis failed: {e}"
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def get_favorite_cards(player_identifier: str, limit: int = 5, include_unfinished: bool = False) -> str:
+    """Ranks the Kingdom cards a player chooses most, e.g. "what is Chris's favorite card?".
+
+    A favorite is a card the player buys in a large share of the games where it was
+    available, not the one with the most copies. Cards seen in few games rank lower.
+    Counts BUY events only, in finished games unless include_unfinished is true.
+    Basic cards such as Silver and Province are excluded. Simulated games count too.
+    """
+    def analyze(cur, player_id):
+        bought = [row for row in kingdom_card_history(cur, player_id, include_unfinished) if row['bought_in']]
+        if not bought:
+            return (f"No Kingdom card buys found for {player_id} in "
+                    f"{'any game' if include_unfinished else 'finished games'}.")
+        # Adding one bought and one not-bought game keeps 1 of 1 from outranking 9 of 10.
+        bought.sort(key=lambda row: (-(row['bought_in'] + 1) / (row['available'] + 2), -row['copies'], row['name']))
+        lines = [f"Favorite Kingdom cards for {player_id}, by how often they buy it when available:"]
+        for place, row in enumerate(bought[:max(limit, 1)], start=1):
+            few = " - few games" if row['available'] < SMALL_SAMPLE else ""
+            lines.append(f"  {place}. {row['name']}: bought in {rate(row['bought_in'], row['available'])} games, "
+                         f"{row['copies']} copies{few}")
+        return "\n".join(lines)
+    return run_analysis(player_identifier, analyze)
+
+
+@mcp.tool()
+def get_card_win_rates(player_identifier: str | None = None, min_games: int = 1) -> str:
+    """Compares win rates in finished games when a Kingdom card was bought and when it was not.
+
+    Covers one player, or every player if player_identifier is omitted. Only games with
+    the card in the Kingdom count. min_games hides cards bought in fewer games. Ordered
+    by games bought in. A shared win counts as a win. Simulated games count too. This
+    shows which cards go along with winning, not that a card causes wins.
+    """
+    def analyze(cur, player_id):
+        rows = [row for row in kingdom_card_history(cur, player_id, False) if row['bought_in'] >= max(min_games, 1)]
+        who = player_id or "all players"
+        if not rows:
+            return f"No finished games with enough recorded buys found for {who}."
+        rows.sort(key=lambda row: (-row['bought_in'], row['name']))
+        lines = [f"Win rates by Kingdom card for {who} (one game = one player's result):"]
+        for row in rows:
+            skipped = row['available'] - row['bought_in']
+            few = " - few games" if min(row['bought_in'], skipped) < SMALL_SAMPLE else ""
+            lines.append(f"  - {row['name']}: won {rate(row['wins_with'], row['bought_in'])} when bought, "
+                         f"{rate(row['wins_without'], skipped)} when available but not bought{few}")
+        return "\n".join(lines)
+    return run_analysis(player_identifier, analyze)
+
+
+@mcp.tool()
+def get_player_strategy(player_identifier: str) -> str:
+    """Describes a player's strategy per finished game and overall, with wins for each.
+
+    The label is a rough estimate from the cards bought or gained: Big Money when Actions
+    are at most 25% of the Actions and Treasures added, Engine when at least 60%, Mixed in
+    between. It does not detect rushes or judge how cards combine; use the listed cards to
+    say more. Simulated games count too.
+    """
+    def analyze(cur, player_id):
+        cur.execute("""
+            SELECT e.game_id, gp.placement = 1 AS won, c.name, c.is_action, c.is_treasure, c.is_attack,
+                   COALESCE(SUM(e.quantity) FILTER (WHERE e.action_type IN ('BUY', 'GAIN')), 0) AS added,
+                   COALESCE(SUM(e.quantity) FILTER (WHERE e.action_type = 'TRASH'), 0) AS trashed
+            FROM gameevents e
+            JOIN games g ON g.game_id = e.game_id AND g.winning_score IS NOT NULL
+            JOIN gameplayers gp ON gp.game_id = e.game_id AND gp.player_id = e.player_id
+            JOIN cards c ON c.card_id = e.card_id
+            WHERE e.player_id = %s AND e.action_type IN ('BUY', 'GAIN', 'TRASH')
+            GROUP BY e.game_id, g.date_played, gp.placement, c.card_id
+            ORDER BY g.date_played, e.game_id, added DESC, c.name;
+        """, (player_id,))
+        games = {}
+        for row in cur.fetchall():
+            games.setdefault(row['game_id'], []).append(row)
+        if not games:
+            return f"No finished games with recorded buys found for {player_id}."
+
+        totals, details = {}, []
+        for game_id, cards in games.items():
+            def added(column):
+                return sum(card['added'] for card in cards if card[column])
+            label = classify_strategy(added('is_action'), added('is_treasure'))
+            won = bool(cards[0]['won'])
+            count, wins = totals.get(label, (0, 0))
+            totals[label] = (count + 1, wins + won)
+            actions = ", ".join(f"{card['added']} {card['name']}" for card in cards
+                                if card['is_action'] and card['added']) or "none"
+            details.append(f"  - {game_id}: {label}, {'won' if won else 'lost'}. Added {added('is_action')} Actions "
+                           f"({added('is_attack')} Attacks) and {added('is_treasure')} Treasures; trashed "
+                           f"{sum(card['trashed'] for card in cards)}. Actions: {actions}")
+        few = " Few games, so treat this as tentative." if len(games) < SMALL_SAMPLE else ""
+        summary = [f"  - {label}: {count} game{'s' if count != 1 else ''}, won {rate(wins, count)}"
+                   for label, (count, wins) in sorted(totals.items(), key=lambda item: (-item[1][0], item[0]))]
+        return "\n".join([f"Strategy for {player_id} over {len(games)} finished game(s).{few}", *summary,
+                          "By game:", *details])
+    return run_analysis(player_identifier, analyze)
+
 class RecordedEvent(BaseModel):
     """A reported event, not a rules-validated move."""
     action_type: str = Field(min_length=1, description=f"One of: {', '.join(ACTION_TYPES)}")

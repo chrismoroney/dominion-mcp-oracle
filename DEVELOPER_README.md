@@ -72,6 +72,22 @@ venv/bin/python -m unittest discover -s tests -v
 Tests mock database connections and do not modify Neon. Follow with a manual
 end-to-end test against a disposable game/database to verify your deployed schema.
 
+## Analytics tools
+
+These only read the database. They use finished games (those with results from
+`finish_game`), and simulated games count like any other.
+
+- `get_favorite_cards(player_identifier, limit, include_unfinished)`: Kingdom cards ranked
+  by how often the player buys them when available. Cards seen in few games rank lower.
+- `get_card_win_rates(player_identifier, min_games)`: win rate when a Kingdom card was
+  bought and when it was available but not bought, for one player or everyone.
+- `get_player_strategy(player_identifier)`: labels each game by the share of Actions among
+  the Actions and Treasures added: Big Money (up to 25%), Engine (60% or more) or Mixed.
+  This is a rough estimate. The cutoffs are constants in `mcp/mcp_oracle.py`.
+
+Favorites and win rates need the Kingdom to be recorded with `set_kingdom_cards`, and skip
+players with no recorded buys in a game.
+
 ## Ordered event recording
 
 Events are ordered by `gameevents.event_id`, which the database assigns as each row
