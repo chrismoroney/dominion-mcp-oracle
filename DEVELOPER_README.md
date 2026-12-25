@@ -32,7 +32,8 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
 
 - `remove_game_event(game_id, player_identifier, turn_number, action_type,
   card_identifier, quantity)` removes exactly one matching event. Inspect the turn
-  first. Zero or multiple matches leave the database unchanged. Removal is permanent;
+  first. Zero or multiple matches leave the database unchanged. To remove one of several
+  identical events, pass the `event_id` shown in brackets by `get_turn_log`. Removal is permanent;
   this does not provide an audit trail or update the starting-hand snapshot.
 - `finish_game(game_id, winner_identifier, final_scores, placements, turns_taken,
   final_decks)` records the reported outcome. Scores and placements must cover every
@@ -48,6 +49,7 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
 - `log_complete_turn` records Treasures exactly as listed in `played_cards`. Use a zero
   (`{"Copper": 0}`) to report that none were played. If no Treasure is listed, it infers
   the fewest needed to pay for the buys and returns a warning, since that can undercount.
+  Any Treasure with a fixed value can be guessed, including Platinum, but not variable ones like Bank.
 - `get_player_stats` now counts only games with a recorded placement. Simulated games
   with recorded placements remain included. Turn logs list events in recorded order.
 
@@ -104,6 +106,13 @@ both this tool and `log_complete_turn`. Calls append; they do not backdate corre
 `log_complete_turn` groups Action plays before draws. Use the ordered tool
 when those actions interleave. Concurrent writes from other tools can interleave
 with batches; use one recording session/tool stream for a game's announcements.
+
+## Lost connections
+
+Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
+`mcp/mcp_oracle.py`). Each tool writes in a single transaction, so an interrupted call is
+saved completely or not at all. Check the turn log before retrying. The database
+also drops an abandoned session after the same time, so its lock does not block the retry.
 
 ## Input checks
 
@@ -172,7 +181,7 @@ name/expansion pairs reject the whole transaction. Costs and other metadata must
 still be populated separately. Registration briefly locks the cards table against
 concurrent writes while checking and inserting catalog entries.
 
-Card lookup ignores legacy rows whose IDs do not match the coded format and
+Card names can be plural ("Coppers") or use a curly apostrophe. Lookup ignores legacy rows whose IDs do not match the coded format and
 requires an explicit ID when a name matches multiple valid entries. Existing bad
 rows and references are not automatically deleted or repaired. Restart Claude
 Desktop after updating so it reloads the new tool schema. No migration is required.
