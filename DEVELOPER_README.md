@@ -120,6 +120,27 @@ both this tool and `log_complete_turn`. Calls append; they do not backdate corre
 when those actions interleave. Concurrent writes from other tools can interleave
 with batches; use one recording session/tool stream for a game's announcements.
 
+### Where cards came from and what caused it
+
+These need `migrations/003_card_origins.sql`. Apply it before restarting Claude Desktop with
+the updated server (the previous server also works with it applied). Run this from the
+project root:
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/003_card_origins.sql
+```
+
+`log_game_event` and each event in `log_ordered_events` accept two optional details:
+
+- `from_zone`: `HAND`, `DECK`, `DISCARD`, `IN_PLAY`, `SUPPLY`, `TRASH` or `SET_ASIDE` (includes mats).
+- `cause`: the card, Event, Trait or Prophecy that made it happen, stored as `cause_card_id`.
+
+Blank means not recorded, and nothing is guessed. `log_complete_turn` leaves both blank. For
+Throne Room on Smithy, record the first play from `HAND` and the second from `IN_PLAY`, both
+caused by Throne Room. A card trashed from `SUPPLY` (Lurker) does not count against the
+player's deck. `get_card_effects(player_identifier, cause)` counts what a player's cards caused
+on their own turns.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
