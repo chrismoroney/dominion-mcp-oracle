@@ -71,8 +71,21 @@ code update. The server does not calculate final deck composition or scores.
 venv/bin/python -m unittest discover -s tests -v
 ```
 
-Tests mock database connections and do not modify Neon. Follow with a manual
-end-to-end test against a disposable game/database to verify your deployed schema.
+These mock database connections and do not modify Neon. `tests/test_database.py` runs the
+real SQL and is skipped unless `TEST_DATABASE_URL` points to a Postgres database you can
+use for testing. It works in a temporary schema and never reads `DATABASE_URL`:
+
+```bash
+TEST_DATABASE_URL=postgresql://localhost/postgres venv/bin/python -m unittest discover -s tests
+```
+
+GitHub runs both on every pull request, using its own temporary Postgres.
+
+### Creating a new database
+
+Apply every file in `migrations/` in name order, starting with `000_baseline.sql`. This
+creates empty tables; the card catalog has to be loaded separately. An existing database
+only needs the migrations it does not have yet.
 
 ## Analytics tools
 
