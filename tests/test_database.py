@@ -1,6 +1,6 @@
 """Runs the server's real SQL against Postgres. Skipped unless TEST_DATABASE_URL is set.
 
-Never uses DATABASE_URL. Everything happens in a temporary schema that is dropped afterwards.
+Never uses DATABASE_URL, and refuses any database that is not on this machine. Everything happens in a temporary schema that is dropped afterwards.
 """
 import os
 from pathlib import Path
@@ -21,6 +21,19 @@ CARDS = [('B027', 'Copper', 0, 1, 'treasure'), ('B028', 'Silver', 3, 2, 'treasur
          ('P012', "King's Court", 7, 0, 'action')]
 
 
+def is_local(host):
+    """True for this machine: a socket path, or a loopback name or address."""
+    return host.startswith('/') or host in ('localhost', '127.0.0.1', '::1')
+
+
+class LocalOnlyTests(unittest.TestCase):
+    def test_remote_hosts_are_not_local(self):
+        for host in ('localhost', '127.0.0.1', '::1', '/tmp'):
+            self.assertTrue(is_local(host), host)
+        for host in ('ep-example.aws.neon.tech', 'localhost.example.com', '10.0.0.5', ''):
+            self.assertFalse(is_local(host), host)
+
+
 @unittest.skipUnless(TEST_DATABASE_URL, 'TEST_DATABASE_URL is not set')
 class DatabaseTests(unittest.TestCase):
     def setUp(self):
@@ -28,6 +41,9 @@ class DatabaseTests(unittest.TestCase):
         self.db = psycopg2.connect(TEST_DATABASE_URL)
         self.db.autocommit = True
         self.addCleanup(self.db.close)
+        # The host actually connected to, so PGHOST and similar settings are covered too.
+        if not is_local(self.db.info.host):
+            self.fail('TEST_DATABASE_URL must be a database on this machine. Nothing was changed.')
         self.run_sql(f'CREATE SCHEMA {self.schema}')
         self.addCleanup(self.run_sql, f'DROP SCHEMA {self.schema} CASCADE')
         self.run_sql(f'SET search_path TO {self.schema}')

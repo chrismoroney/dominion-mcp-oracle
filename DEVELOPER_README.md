@@ -72,8 +72,8 @@ venv/bin/python -m unittest discover -s tests -v
 ```
 
 These mock database connections and do not modify Neon. `tests/test_database.py` runs the
-real SQL and is skipped unless `TEST_DATABASE_URL` points to a Postgres database you can
-use for testing. It works in a temporary schema and never reads `DATABASE_URL`:
+real SQL and is skipped unless `TEST_DATABASE_URL` points to a Postgres database on your own
+machine. It refuses any other host, works in a temporary schema and never reads `DATABASE_URL`:
 
 ```bash
 TEST_DATABASE_URL=postgresql://localhost/postgres venv/bin/python -m unittest discover -s tests
