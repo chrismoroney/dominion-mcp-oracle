@@ -1,0 +1,160 @@
+"""Runs the server's real SQL against Postgres. Skipped unless TEST_DATABASE_URL is set.
+
+Never uses DATABASE_URL, and refuses any database that is not on this machine. Everything happens in a temporary schema that is dropped afterwards.
+"""
+import os
+from pathlib import Path
+import re
+import unittest
+import uuid
+from unittest.mock import patch
+import psycopg2
+from test_recording_tools import oracle, call
+
+TEST_DATABASE_URL = os.environ.get('TEST_DATABASE_URL')
+MIGRATIONS = sorted((Path(__file__).parents[1] / 'migrations').glob('*.sql'))
+
+# id, name, cost, plus_coin, type
+CARDS = [('B027', 'Copper', 0, 1, 'treasure'), ('B028', 'Silver', 3, 2, 'treasure'), ('B029', 'Gold', 6, 3, 'treasure'),
+         ('P021', 'Platinum', 9, 5, 'treasure'), ('B030', 'Estate', 2, 0, 'victory'), ('P022', 'Colony', 11, 0, 'victory'),
+         ('B033', 'Curse', 0, 0, None), ('B021', 'Smithy', 4, 0, 'action'), ('B025', 'Witch', 5, 0, 'action'),
+         ('P012', "King's Court", 7, 0, 'action')]
+
+
+def is_local(host):
+    """True for this machine: a socket path, or a loopback name or address."""
+    return host.startswith('/') or host in ('localhost', '127.0.0.1', '::1')
+
+
+class LocalOnlyTests(unittest.TestCase):
+    def test_remote_hosts_are_not_local(self):
+        for host in ('localhost', '127.0.0.1', '::1', '/tmp'):
+            self.assertTrue(is_local(host), host)
+        for host in ('ep-example.aws.neon.tech', 'localhost.example.com', '10.0.0.5', ''):
+            self.assertFalse(is_local(host), host)
+
+
+@unittest.skipUnless(TEST_DATABASE_URL, 'TEST_DATABASE_URL is not set')
+class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        self.schema = f'test_{uuid.uuid4().hex}'
+        self.db = psycopg2.connect(TEST_DATABASE_URL)
+        self.db.autocommit = True
+        self.addCleanup(self.db.close)
+        # The host actually connected to, so PGHOST and similar settings are covered too.
+        if not is_local(self.db.info.host):
+            self.fail('TEST_DATABASE_URL must be a database on this machine. Nothing was changed.')
+        self.run_sql(f'CREATE SCHEMA {self.schema}')
+        self.addCleanup(self.run_sql, f'DROP SCHEMA {self.schema} CASCADE')
+        self.run_sql(f'SET search_path TO {self.schema}')
+        for migration in MIGRATIONS:
+            self.run_sql(migration.read_text())
+        for player in (('P001', 'Alice'), ('P002', 'Bob')):
+            self.run_sql('INSERT INTO players (player_id, first_name) VALUES (%s, %s)', player)
+        for card_id, name, cost, coins, kind in CARDS:
+            self.run_sql("""INSERT INTO cards (card_id, name, expansion, cost_coin, plus_coin, is_treasure, is_victory, is_action)
+                            VALUES (%s, %s, 'Test', %s, %s, %s, %s, %s)""",
+                         (card_id, name, cost, coins, *(kind == k for k in ('treasure', 'victory', 'action'))))
+        self.new_game('G-1')
+        url = psycopg2.extensions.make_dsn(TEST_DATABASE_URL, options=f'-c search_path={self.schema}')
+        patcher = patch.object(oracle, 'DATABASE_URL', url)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_sql(self, sql, params=None):
+        with self.db.cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall() if cur.description else None
+
+    def new_game(self, game_id, kingdom=('B021', 'B025')):
+        self.run_sql('INSERT INTO games (game_id) VALUES (%s)', (game_id,))
+        for seat, player in enumerate(('P001', 'P002'), start=1):
+            self.run_sql('INSERT INTO gameplayers (game_id, player_id, seat_order) VALUES (%s, %s, %s)', (game_id, player, seat))
+        for card in kingdom:
+            self.run_sql('INSERT INTO gamekingdomcards VALUES (%s, %s)', (game_id, card))
+
+    def events(self, game='G-1'):
+        return self.run_sql("""SELECT player_id, active_player_id, turn_number, extra_turn, action_type, card_id, quantity
+                               FROM gameevents WHERE game_id = %s ORDER BY event_id""", (game,))
+
+    def event(self, player, action, card, turn=1, quantity=1, game='G-1', **kwargs):
+        return call('log_game_event', game, player, turn, action, card, quantity, **kwargs)
+
+    def finish(self, scores=(30, 20), ranks=(1, 2), winner='Alice', game='G-1', **kwargs):
+        return call('finish_game', game, winner, dict(zip(('Alice', 'Bob'), scores)),
+                    dict(zip(('Alice', 'Bob'), ranks)), **kwargs)
+
+    def test_complete_turn_guesses_platinum(self):
+        result = call('log_complete_turn', 'G-1', 'Alice', 1, {'Platinum': 1, 'Gold': 2, 'Copper': 1, 'Estate': 1}, {}, {'Colony': 1})
+        self.assertIn('Successfully', result)
+        self.assertIn('WARNING', result)
+        self.assertEqual([event[4:] for event in self.events()], [
+            ('PLAY', 'P021', 1), ('PLAY', 'B029', 2), ('BUY', 'P022', 1), ('CLEANUP', 'B027', 1), ('CLEANUP', 'B030', 1)])
+        self.assertEqual(self.run_sql('SELECT SUM(quantity) FROM turnstartinghands'), [(5,)])
+
+    def test_event_on_another_players_extra_turn(self):
+        self.assertIn('Successfully', self.event('Bob', 'gain', 'Curses', active_player='Alice', extra_turn=1))
+        self.assertEqual(self.events(), [('P002', 'P001', 1, 1, 'GAIN', 'B033', 1)])
+        self.assertIn("Player Bob (P002), Turn 1 (extra turn 1, Alice (P001)'s turn):\n  - GAIN: 1x Curse", call('get_turn_log', 'G-1', 1))
+
+    def test_hand_can_be_logged_for_normal_and_extra_turn(self):
+        for extra in (0, 1):
+            self.assertIn('Successfully', call('log_starting_hand', 'G-1', 'Alice', 1, {'Copper': 5}, extra_turn=extra))
+        self.assertIn('Failed', call('log_starting_hand', 'G-1', 'Alice', 1, {'Copper': 5}))
+
+    def test_resend_is_refused_and_bad_batch_saves_nothing(self):
+        batch = [oracle.RecordedEvent(action_type='PLAY', card_identifier=card, quantity=1) for card in ('King\u2019s Court', 'Smithy')]
+        self.assertIn('Recorded 2', call('log_ordered_events', 'G-1', 'Alice', 1, batch))
+        self.assertIn('repeat=True', call('log_ordered_events', 'G-1', 'Alice', 1, batch))
+        batch[1].card_identifier = 'Smithee'
+        self.assertIn('Failed', call('log_ordered_events', 'G-1', 'Alice', 2, batch))
+        self.assertEqual(len(self.events()), 2)
+
+    def test_one_of_several_identical_events_can_be_removed(self):
+        for _ in range(3):
+            self.event('Alice', 'PLAY', 'Smithy', repeat=True)
+        refusal = call('remove_game_event', 'G-1', 'Alice', 1, 'PLAY', 'Smithy', 1)
+        ids = [int(value) for value in re.search(r'\(([\d, ]+)\)', refusal)[1].split(', ')]
+        self.assertIn('Removed one', call('remove_game_event', 'G-1', 'Alice', 1, 'PLAY', 'Smithy', 1, event_id=ids[1]))
+        self.assertEqual(self.run_sql('SELECT event_id FROM gameevents ORDER BY 1'), [(ids[0],), (ids[2],)])
+
+    def test_tiebreak_ignores_extra_turns(self):
+        for player, turn, extra in (('Alice', 1, 0), ('Alice', 2, 0), ('Bob', 1, 0), ('Bob', 1, 1), ('Bob', 1, 2)):
+            self.event(player, 'BUY', 'Silver', turn=turn, extra_turn=extra)
+        self.assertIn('so P002 places higher', self.finish((30, 30)))
+        self.assertIn('winner P002', self.finish((30, 30), (2, 1), 'Bob'))
+        self.assertEqual(self.run_sql('SELECT winner_id, winning_score FROM games'), [('P002', 30)])
+
+    def test_shared_win_and_finished_game(self):
+        self.assertIn('shared win', self.finish((30, 30), (1, 1), None, turns_taken={'Alice': 9, 'Bob': 9}))
+        self.assertEqual(self.run_sql('SELECT winner_id, winning_score FROM games'), [(None, 30)])
+        self.assertIn('already finished', self.event('Alice', 'BUY', 'Silver'))
+        self.assertIn('Successfully', self.event('Alice', 'BUY', 'Silver', correction=True))
+
+    def test_final_decks(self):
+        self.event('Bob', 'GAIN', 'Curse', active_player='Alice')
+        self.event('Bob', 'TRASH', 'Estate', quantity=3)
+        result = self.finish(final_decks={'Alice': {'Coppers': 7}})
+        self.assertIn('- P002: 7 Copper, 1 Curse', result)
+        self.assertEqual(self.run_sql('SELECT player_id, card_id, count FROM finaldeckcomposition'), [('P001', 'B027', 7)])
+
+    def test_analytics(self):
+        self.new_game('G-2')
+        self.event('Alice', 'BUY', 'Witch', quantity=2)
+        for game in ('G-1', 'G-2'):
+            self.event('Alice', 'BUY', 'Gold', turn=2, quantity=6, game=game)
+        self.assertIn('No Kingdom card buys', call('get_favorite_cards', 'Alice'))  # nothing finished yet
+        self.finish(), self.finish((10, 20), (2, 1), 'Bob', game='G-2')
+        self.assertIn('Witch: bought in 1 of 2 (50%) games, 2 copies', call('get_favorite_cards', 'Alice'))
+        self.assertIn('Witch: won 1 of 1 (100%) when bought, 0 of 1 (0%) when available', call('get_card_win_rates', 'Alice'))
+        self.assertIn('Big Money: 2 games, won 1 of 2', call('get_player_strategy', 'Alice'))
+
+    def test_database_rejects_broken_rows(self):
+        for row in (('G-1', 'P001', 1, 'PLAY', 'NOPE'), ('G-1', 'P001', 0, 'PLAY', 'B027'),
+                    ('G-1', 'P001', 1, 'play', 'B027'), ('G-1', None, 1, 'PLAY', 'B027')):
+            with self.subTest(row=row), self.assertRaises(psycopg2.IntegrityError):
+                self.run_sql('INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id) VALUES (%s, %s, %s, %s, %s)', row)
+
+
+if __name__ == '__main__':
+    unittest.main()
