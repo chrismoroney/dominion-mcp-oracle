@@ -157,6 +157,16 @@ The same tools accept an optional `to_zone`: `HAND`, `DECK_TOP`, `DECK_BOTTOM`, 
 hand. Blank means not recorded. For a card put on the bottom of the deck, record `TOPDECK`
 to `DECK_BOTTOM`.
 
+## Masquerade
+
+`log_masquerade(game_id, active_player, turn_number, passes)` records the passing step, e.g.
+`{"Chris": "Estate", "Mom": "Curse", "Dad": null}`. List every player, with null for an empty
+hand. Each card goes to the next player in `seat_order` who has cards in hand, and is stored as
+a PASS for the player who gave it and a RECEIVE for the player who got it. Both count in
+calculated decks. Passed cards are not gained, so they are not in buy or strategy reports.
+Record the PLAY and DRAW before this call and any TRASH after it, with `log_ordered_events`.
+No migration is required.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
