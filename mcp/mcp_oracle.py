@@ -102,7 +102,7 @@ def normalize_action(action_type: str) -> str:
     hint = f" Did you mean {close[0]}?" if close else ""
     raise ValueError(f"Unknown action type '{action_type}'.{hint} Use one of: {', '.join(ACTION_TYPES)}.")
 
-FROM_ZONES = ("HAND", "DECK", "DISCARD", "IN_PLAY", "SUPPLY", "TRASH", "SET_ASIDE")
+FROM_ZONES = ("HAND", "DECK", "DISCARD", "IN_PLAY", "SUPPLY", "NON_SUPPLY", "TRASH", "SET_ASIDE")
 ZONE_ALIASES = {"DISCARD_PILE": "DISCARD", "DRAW_PILE": "DECK", "PLAY": "IN_PLAY", "MAT": "SET_ASIDE"}
 
 def normalize_zone(from_zone: str | None) -> str | None:
@@ -663,10 +663,13 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     player whose turn it was, and use that turn's turn_number and extra_turn. Omit it for
     a player's own turn. extra_turn is 0 normally, 1 for an extra turn taken after it.
 
-    from_zone is where the card came from (HAND, DECK, DISCARD, IN_PLAY, SUPPLY, TRASH or
-    SET_ASIDE) and cause is the card that made it happen, e.g. a Curse gained from SUPPLY
-    because of Witch. Both are optional: give them only if the user said so or it is clear,
-    and do not ask for them. A card replayed by Throne Room comes from IN_PLAY.
+    from_zone is where the card came from (HAND, DECK, DISCARD, IN_PLAY, SUPPLY, NON_SUPPLY,
+    TRASH or SET_ASIDE) and cause is the card that made it happen, e.g. a Curse gained from
+    SUPPLY because of Witch. Both are optional: give them only if the user said so or it is
+    clear, and do not ask for them. A card replayed by Throne Room comes from IN_PLAY. Loot
+    comes from NON_SUPPLY. TRASH from SUPPLY means the player never gained the card (Lurker);
+    if it was gained and then trashed (Watchtower), record GAIN, then TRASH from DISCARD.
+    The cause can be a card played on an earlier turn or by another player.
     """
     conn = get_db_connection()
     cur = conn.cursor()
@@ -712,7 +715,9 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     Each event can also have from_zone and cause. Both are optional: give them only if the
     user said so or it is clear, and do not ask for them. For Throne Room on Smithy, record
     PLAY Smithy from HAND and later PLAY Smithy from IN_PLAY, both with cause Throne Room.
-    Split cards that came from different places into separate events.
+    Split cards that came from different places into separate events. Loot comes from
+    NON_SUPPLY. TRASH from SUPPLY means the player never gained the card (Lurker); if it was
+    gained and then trashed (Watchtower), record GAIN, then TRASH from DISCARD.
     """
     if not events:
         return "No events supplied; nothing recorded."

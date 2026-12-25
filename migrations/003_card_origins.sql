@@ -5,10 +5,11 @@
 -- Everything runs in one transaction: if any step fails, nothing changes.
 BEGIN;
 
+-- NON_SUPPLY is a pile outside the Supply, such as Loot.
 -- NULL in either column means it was not recorded. Existing events stay NULL.
 ALTER TABLE gameevents
     ADD COLUMN from_zone VARCHAR(20)
-        CHECK (from_zone IN ('HAND', 'DECK', 'DISCARD', 'IN_PLAY', 'SUPPLY', 'TRASH', 'SET_ASIDE')),
+        CHECK (from_zone IN ('HAND', 'DECK', 'DISCARD', 'IN_PLAY', 'SUPPLY', 'NON_SUPPLY', 'TRASH', 'SET_ASIDE')),
     ADD COLUMN cause_card_id VARCHAR(20) REFERENCES cards(card_id);
 
 COMMIT;

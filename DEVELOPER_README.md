@@ -132,13 +132,15 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
 
 `log_game_event` and each event in `log_ordered_events` accept two optional details:
 
-- `from_zone`: `HAND`, `DECK`, `DISCARD`, `IN_PLAY`, `SUPPLY`, `TRASH` or `SET_ASIDE` (includes mats).
+- `from_zone`: `HAND`, `DECK`, `DISCARD`, `IN_PLAY`, `SUPPLY`, `NON_SUPPLY` (piles outside
+  the Supply, such as Loot), `TRASH` or `SET_ASIDE` (includes mats).
 - `cause`: the card, Event, Trait or Prophecy that made it happen, stored as `cause_card_id`.
 
 Blank means not recorded, and nothing is guessed. `log_complete_turn` leaves both blank. For
 Throne Room on Smithy, record the first play from `HAND` and the second from `IN_PLAY`, both
 caused by Throne Room. A card trashed from `SUPPLY` (Lurker) does not count against the
-player's deck. `get_card_effects(player_identifier, cause)` counts what a player's cards caused
+player's deck. If a card was gained and then trashed (Watchtower), record a `GAIN`, then a
+`TRASH` from `DISCARD`. `get_card_effects(player_identifier, cause)` counts what a player's cards caused
 on their own turns.
 
 ## Lost connections

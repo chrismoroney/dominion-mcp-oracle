@@ -168,6 +168,17 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('- P001: 1 Witch, 7 Copper, 2 Estate', self.finish())
         self.assertIn('trashed 1.', call('get_player_strategy', 'Alice'))
 
+    def test_loot_and_cards_trashed_when_gained(self):
+        self.add_cards('Looting', rules_text='Event')
+        self.add_cards('Sword', rules_text='Loot')
+        self.add_cards('Watchtower')
+        self.event('Alice', 'GAIN', 'Sword', from_zone='non-supply', cause='Looting')
+        self.event('Alice', 'GAIN', 'Curse', active_player='Bob', from_zone='SUPPLY', cause='Witch')
+        self.event('Alice', 'TRASH', 'Curse', active_player='Bob', from_zone='DISCARD', cause='Watchtower')
+        self.assertEqual([row[0] for row in self.run_sql('SELECT from_zone FROM gameevents ORDER BY event_id')],
+                         ['NON_SUPPLY', 'SUPPLY', 'DISCARD'])
+        self.assertIn('- P001: 7 Copper, 3 Estate, 1 Sword', self.finish())
+
     def test_card_effects(self):
         self.assertIn('No events with a recorded cause', call('get_card_effects', 'Alice'))
         self.event('Bob', 'GAIN', 'Curse', active_player='Alice', from_zone='SUPPLY', cause='Witch')
