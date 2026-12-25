@@ -15,7 +15,8 @@ TEST_DATABASE_URL = os.environ.get('TEST_DATABASE_URL')
 MIGRATIONS = sorted((Path(__file__).parents[1] / 'migrations').glob('*.sql'))
 
 # id, name, cost, plus_coin, type
-CARDS = [('B027', 'Copper', 0, 1, 'treasure'), ('B028', 'Silver', 3, 2, 'treasure'), ('B029', 'Gold', 6, 3, 'treasure'),
+CARDS = [('I010', 'Lurker', 2, 0, 'action'), ('B022', 'Throne Room', 4, 0, 'action'),
+         ('B027', 'Copper', 0, 1, 'treasure'), ('B028', 'Silver', 3, 2, 'treasure'), ('B029', 'Gold', 6, 3, 'treasure'),
          ('P021', 'Platinum', 9, 5, 'treasure'), ('B030', 'Estate', 2, 0, 'victory'), ('P022', 'Colony', 11, 0, 'victory'),
          ('B033', 'Curse', 0, 0, None), ('B021', 'Smithy', 4, 0, 'action'), ('B025', 'Witch', 5, 0, 'action'),
          ('P012', "King's Court", 7, 0, 'action')]
@@ -138,6 +139,58 @@ class DatabaseTests(unittest.TestCase):
         result = self.finish(final_decks={'Alice': {'Coppers': 7}})
         self.assertIn('- P002: 7 Copper, 1 Curse', result)
         self.assertEqual(self.run_sql('SELECT player_id, card_id, count FROM finaldeckcomposition'), [('P001', 'B027', 7)])
+
+    def test_origins_are_saved_shown_and_optional(self):
+        def play(card, **origin):
+            return oracle.RecordedEvent(action_type='PLAY', card_identifier=card, quantity=1, **origin)
+        batch = [play('Throne Room'), play('Smithy', from_zone='hand', cause='Throne Room'),
+                 play('Smithy', from_zone='in play', cause='throne rooms')]
+        self.assertIn('Recorded 3', call('log_ordered_events', 'G-1', 'Alice', 1, batch))
+        self.assertIn('repeat=True', call('log_ordered_events', 'G-1', 'Alice', 1, batch))
+        self.assertIn('Successfully', self.event('Alice', 'PLAY', 'Smithy', from_zone='DISCARD', cause='Throne Room'))
+        self.assertEqual(self.run_sql('SELECT from_zone, cause_card_id FROM gameevents ORDER BY event_id'),
+                         [(None, None), ('HAND', 'B022'), ('IN_PLAY', 'B022'), ('DISCARD', 'B022')])
+        log = call('get_turn_log', 'G-1', 1)
+        self.assertRegex(log, r'PLAY: 1x Throne Room \[')
+        self.assertIn('PLAY: 1x Smithy (from in play, because of Throne Room) [', log)
+
+    def test_bad_origins_save_nothing(self):
+        self.assertIn("Unknown from_zone 'pocket'", self.event('Alice', 'PLAY', 'Smithy', from_zone='pocket'))
+        self.assertIn('Failed', self.event('Alice', 'PLAY', 'Smithy', cause='Thrown Rune'))
+        self.assertEqual(self.events(), [])
+        with self.assertRaises(psycopg2.IntegrityError):
+            self.run_sql("INSERT INTO gameevents (game_id, player_id, turn_number, action_type, from_zone) VALUES ('G-1', 'P001', 1, 'PLAY', 'hand')")
+
+    def test_card_trashed_from_the_supply_was_never_owned(self):
+        self.event('Alice', 'TRASH', 'Witch', from_zone='SUPPLY', cause='Lurker')
+        self.event('Alice', 'GAIN', 'Witch', from_zone='TRASH', cause='Lurker')
+        self.event('Alice', 'TRASH', 'Estate', from_zone='HAND')
+        self.assertIn('- P001: 1 Witch, 7 Copper, 2 Estate', self.finish())
+        self.assertIn('trashed 1.', call('get_player_strategy', 'Alice'))
+
+    def test_loot_and_cards_trashed_when_gained(self):
+        self.add_cards('Looting', rules_text='Event')
+        self.add_cards('Sword', rules_text='Loot')
+        self.add_cards('Watchtower')
+        self.event('Alice', 'GAIN', 'Sword', from_zone='non-supply', cause='Looting')
+        self.event('Alice', 'GAIN', 'Curse', active_player='Bob', from_zone='SUPPLY', cause='Witch')
+        self.event('Alice', 'TRASH', 'Curse', active_player='Bob', from_zone='DISCARD', cause='Watchtower')
+        self.assertEqual([row[0] for row in self.run_sql('SELECT from_zone FROM gameevents ORDER BY event_id')],
+                         ['NON_SUPPLY', 'SUPPLY', 'DISCARD'])
+        self.assertIn('- P001: 7 Copper, 3 Estate, 1 Sword', self.finish())
+
+    def test_card_effects(self):
+        self.assertIn('No events with a recorded cause', call('get_card_effects', 'Alice'))
+        self.event('Bob', 'GAIN', 'Curse', active_player='Alice', from_zone='SUPPLY', cause='Witch')
+        self.event('Bob', 'GAIN', 'Curse', turn=2, active_player='Alice', cause='Witch')
+        self.event('Alice', 'DRAW', 'Copper', quantity=2, cause='Witch')
+        self.event('Bob', 'GAIN', 'Curse', turn=3, active_player='Alice')
+        self.event('Alice', 'DRAW', 'Copper', quantity=3, cause='Smithy')
+        result = call('get_card_effects', 'Alice', 'Witch')
+        self.assertIn('Witch:\n  - self: DRAW 2x Copper in 1 game\n  - opponents: GAIN 2x Curse in 1 game', result)
+        self.assertNotIn('Smithy', result)
+        self.assertIn('Smithy:', call('get_card_effects', 'Alice'))
+        self.assertIn('No events', call('get_card_effects', 'Bob'))
 
     def add_cards(self, *names, rules_text=None, victory=False):
         start = self.run_sql('SELECT COUNT(*) FROM cards')[0][0]
