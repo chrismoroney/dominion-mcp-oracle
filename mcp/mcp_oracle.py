@@ -376,7 +376,8 @@ def get_player_strategy(player_identifier: str) -> str:
     The label is a rough estimate from the cards bought or gained: Big Money when Actions
     are at most 25% of the Actions and Treasures added, Engine when at least 60%, Mixed in
     between. It does not detect rushes or judge how cards combine; use the listed cards to
-    say more. Simulated games count too.
+    say more. Cards gained or trashed because of an opponent (Swindler, Witch, Corsair) are left
+    out, since the player did not choose them. Simulated games count too.
     """
     def analyze(cur, player_id):
         cur.execute("""
@@ -388,10 +389,13 @@ def get_player_strategy(player_identifier: str) -> str:
             JOIN games g ON g.game_id = e.game_id AND g.winning_score IS NOT NULL
             JOIN gameplayers gp ON gp.game_id = e.game_id AND gp.player_id = e.player_id
             JOIN cards c ON c.card_id = e.card_id
+            LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
             WHERE e.player_id = %s AND e.action_type IN ('BUY', 'GAIN', 'TRASH')
+              AND (e.active_player_id IS NULL OR e.active_player_id = e.player_id OR cause.name = ANY(%s))
+              AND NOT (e.action_type = 'TRASH' AND cause.name IS NOT DISTINCT FROM 'Corsair')
             GROUP BY e.game_id, g.date_played, gp.placement, c.card_id
             ORDER BY g.date_played, e.game_id, added DESC, c.name;
-        """, (player_id,))
+        """, (player_id, list(OWN_EFFECT_CARDS)))
         games = {}
         for row in cur.fetchall():
             games.setdefault(row['game_id'], []).append(row)
