@@ -105,6 +105,9 @@ def normalize_action(action_type: str) -> str:
 # These only ever affect their owner, sometimes on another player's turn.
 OWN_EFFECT_CARDS = ("Diplomat", "Mapmaker", "Moat", "Monkey", "Pirate", "Shield", "Stowaway", "Watchtower")
 
+# Opponents choose for themselves whether to trash a card when someone plays these.
+OPPONENT_CHOICE_CARDS = ("Bishop",)
+
 def refuse_one_sided_pass(actions, correction: bool) -> None:
     """A pass recorded for one player only would take a card from one deck and never add it to another."""
     if not correction and any(action in ("PASS", "RECEIVE") for action in actions):
@@ -383,7 +386,8 @@ def get_player_strategy(player_identifier: str) -> str:
     are at most 25% of the Actions and Treasures added, Engine when at least 60%, Mixed in
     between. It does not detect rushes or judge how cards combine; use the listed cards to
     say more. Cards gained or trashed because of an opponent (Swindler, Witch, Corsair) are left
-    out, since the player did not choose them. Simulated games count too.
+    out, since the player did not choose them; trashing to an opponent's Bishop is a choice, so it
+    counts. Simulated games count too.
     """
     def analyze(cur, player_id):
         cur.execute("""
@@ -401,7 +405,7 @@ def get_player_strategy(player_identifier: str) -> str:
               AND NOT (e.action_type = 'TRASH' AND cause.name IS NOT DISTINCT FROM 'Corsair')
             GROUP BY e.game_id, g.date_played, gp.placement, c.card_id
             ORDER BY g.date_played, e.game_id, added DESC, c.name;
-        """, (player_id, list(OWN_EFFECT_CARDS)))
+        """, (player_id, list(OWN_EFFECT_CARDS + OPPONENT_CHOICE_CARDS)))
         games = {}
         for row in cur.fetchall():
             games.setdefault(row['game_id'], []).append(row)

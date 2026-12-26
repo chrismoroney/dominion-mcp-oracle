@@ -363,16 +363,17 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('Big Money: 2 games, won 1 of 2', call('get_player_strategy', 'Alice'))
 
     def test_strategy_counts_only_the_players_own_choices(self):
-        self.add_cards('Swindler', 'Corsair', 'Watchtower')
+        self.add_cards('Swindler', 'Corsair', 'Watchtower', 'Bishop')
         self.event('Alice', 'BUY', 'Witch')
         self.event('Alice', 'TRASH', 'Estate', cause='Smithy')
         self.event('Alice', 'TRASH', 'Gold', cause='Corsair')  # an opponent's Corsair, on her own turn
         self.event('Alice', 'TRASH', 'Copper', active_player='Bob', cause='Swindler')
         self.event('Alice', 'GAIN', 'Smithy', quantity=5, active_player='Bob', cause='Swindler')
         self.event('Alice', 'TRASH', 'Curse', active_player='Bob', cause='Watchtower')
+        self.event('Alice', 'TRASH', 'Copper', active_player='Bob', cause='Bishop')
         self.finish()
         result = call('get_player_strategy', 'Alice')
-        self.assertIn('Added 1 Actions (0 Attacks) and 0 Treasures; trashed 2. Actions: 1 Witch', result)
+        self.assertIn('Added 1 Actions (0 Attacks) and 0 Treasures; trashed 3. Actions: 1 Witch', result)
 
     def test_database_rejects_broken_rows(self):
         for row in (('G-1', 'P001', 1, 'PLAY', 'NOPE'), ('G-1', 'P001', 0, 'PLAY', 'B027'),
