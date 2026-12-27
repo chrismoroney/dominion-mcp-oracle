@@ -100,6 +100,10 @@ These only read the database. They use finished games (those with results from
   the Actions and Treasures added: Big Money (up to 25%), Engine (60% or more) or Mixed.
   This is a rough estimate. The cutoffs are constants in `mcp/mcp_oracle.py`.
 
+- `get_repeated_cards(player_identifier)`: how often each player doubled or tripled a card with
+  Throne Room, King's Court, Tiara, Practice, Flagship or Daimyo (`REPEAT_CARDS`), and which
+  cards. Includes unfinished games. Only counts plays recorded with their cause.
+
 Favorites and win rates need the Kingdom to be recorded with `set_kingdom_cards`, and skip
 players with no recorded buys in a game.
 

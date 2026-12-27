@@ -362,6 +362,41 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('Witch: won 1 of 1 (100%) when bought, 0 of 1 (0%) when available', call('get_card_win_rates', 'Alice'))
         self.assertIn('Big Money: 2 games, won 1 of 2', call('get_player_strategy', 'Alice'))
 
+    def test_repeated_cards(self):
+        self.add_cards('Tiara', 'Flagship', 'Vassal')
+        def play(card, cause, times, player='Alice', turn=1, first='HAND'):
+            self.assertIn('Successfully', self.event(player, 'PLAY', card, turn=turn, cause=cause, from_zone=first))
+            if times > 1:
+                self.assertIn('Successfully', self.event(player, 'PLAY', card, turn=turn, cause=cause,
+                                                         from_zone='IN_PLAY', quantity=times - 1))
+        self.assertIn('No doubled or tripled cards recorded for any player', call('get_repeated_cards'))
+        play("King's Court", "King's Court", 3)
+        play('Smithy', "King's Court", 3)
+        play('Witch', "King's Court", 3)
+        play('Smithy', "King's Court", 3, turn=2)
+        play('Gold', 'Tiara', 2, turn=2)
+        play('Smithy', 'Throne Room', 2, player='Bob')
+        play('Smithy', 'Flagship', 1, player='Bob', turn=2)  # the normal first play, not a repeat
+        play('Smithy', 'Flagship', 1, player='Bob', turn=2, first='IN_PLAY')
+        play('Smithy', 'Vassal', 1, player='Bob', turn=2, first='DISCARD')
+        self.event('Bob', 'PLAY', 'Smithy', turn=3)
+        alice = call('get_repeated_cards', 'Alice')
+        self.assertIn("  - King's Court tripled 4 cards: Smithy 2x in 1 game, King's Court 1x in 1 game, Witch 1x in 1 game", alice)
+        self.assertIn('  - Tiara doubled 1 card: Gold 1x in 1 game', alice)
+        self.assertNotIn('Bob', alice)
+        everyone = call('get_repeated_cards')
+        self.assertIn('Alice (P001):', everyone)
+        self.assertIn('Bob (P002):\n  - Flagship doubled 1 card: Smithy 1x in 1 game\n'
+                      '  - Throne Room doubled 1 card: Smithy 1x in 1 game', everyone)
+        self.assertNotIn('Vassal', everyone)
+
+    def test_repeated_cards_without_zones(self):
+        self.event('Alice', 'PLAY', 'Smithy', cause="King's Court", quantity=3)
+        self.event('Alice', 'PLAY', 'Witch', cause='Throne Room', quantity=4)
+        result = call('get_repeated_cards', 'Alice')
+        self.assertIn("King's Court tripled 1 card: Smithy 1x", result)
+        self.assertIn('Throne Room doubled 2 cards: Witch 2x', result)
+
     def test_strategy_counts_only_the_players_own_choices(self):
         self.add_cards('Swindler', 'Corsair', 'Watchtower', 'Bishop')
         self.event('Alice', 'BUY', 'Witch')

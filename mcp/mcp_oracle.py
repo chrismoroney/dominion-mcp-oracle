@@ -108,6 +108,10 @@ OWN_EFFECT_CARDS = ("Diplomat", "Mapmaker", "Moat", "Monkey", "Pirate", "Shield"
 # Opponents choose for themselves whether to trash a card when someone plays these.
 OPPONENT_CHOICE_CARDS = ("Bishop",)
 
+# How many plays with this cause make up one repeated card. Flagship and Daimyo repeat a card
+# that was already played normally, so only the second play has them as its cause.
+REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "Tiara": 2, "Practice": 2, "Flagship": 1, "Daimyo": 1}
+
 def refuse_one_sided_pass(actions, correction: bool) -> None:
     """A pass recorded for one player only would take a card from one deck and never add it to another."""
     if not correction and any(action in ("PASS", "RECEIVE") for action in actions):
@@ -482,6 +486,57 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     return run_analysis(player_identifier, analyze)
 
 
+@mcp.tool()
+def get_repeated_cards(player_identifier: str | None = None) -> str:
+    """Counts how often players doubled or tripled a card, e.g. Smithy with King's Court.
+
+    Covers one player, or every player if player_identifier is omitted, in finished and
+    unfinished games. Counts Throne Room, King's Court, Tiara, Practice, Flagship and Daimyo.
+    A card played three times by King's Court counts once, as tripled. When one of these cards
+    repeats another, each is counted: King's Court on King's Court on three Monuments is one
+    King's Court and three Monuments tripled. Only plays recorded with their cause can be
+    counted, so these are minimum counts: say so. Simulated games count too.
+    """
+    def analyze(cur, player_id):
+        cur.execute("""
+            WITH repeats AS (SELECT * FROM unnest(%s, %s) AS r(name, plays)),
+            turns AS (
+                SELECT e.player_id, e.game_id, cause.name AS cause, r.plays, c.name,
+                       CEIL(SUM(e.quantity)::numeric / r.plays)::int AS times
+                FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
+                JOIN repeats r ON r.name = cause.name
+                JOIN cards c ON c.card_id = e.card_id
+                WHERE e.action_type = 'PLAY' AND e.player_id = COALESCE(%s, e.player_id)
+                  AND (r.plays > 1 OR e.from_zone IS DISTINCT FROM 'HAND')
+                GROUP BY e.player_id, e.game_id, e.active_player_id, e.turn_number, e.extra_turn,
+                         cause.name, r.plays, c.name
+            )
+            SELECT t.player_id, p.first_name, t.cause, t.plays, t.name, SUM(t.times) AS times,
+                   COUNT(DISTINCT t.game_id) AS games
+            FROM turns t JOIN players p ON p.player_id = t.player_id
+            GROUP BY t.player_id, p.first_name, t.cause, t.plays, t.name
+            ORDER BY t.player_id, t.cause, times DESC, t.name;
+        """, (list(REPEAT_CARDS), list(REPEAT_CARDS.values()), player_id))
+        rows = cur.fetchall()
+        if not rows:
+            return f"No doubled or tripled cards recorded for {player_id or 'any player'}."
+        lines = ["Doubled and tripled cards. Causes are optional, so these are minimum counts."]
+        groups = {}
+        for row in rows:
+            groups.setdefault((row['player_id'], row['first_name']), {}).setdefault(
+                (row['cause'], row['plays']), []).append(row)
+        for (row_player, first_name), causes in groups.items():
+            lines.append(f"{first_name} ({row_player}):")
+            for (cause, plays), cards in causes.items():
+                total = sum(card['times'] for card in cards)
+                listed = ", ".join(f"{card['name']} {card['times']}x in {card['games']} "
+                                   f"game{'s' if card['games'] != 1 else ''}" for card in cards)
+                lines.append(f"  - {cause} {'tripled' if plays == 3 else 'doubled'} {total} "
+                             f"card{'s' if total != 1 else ''}: {listed}")
+        return "\n".join(lines)
+    return run_analysis(player_identifier, analyze)
+
+
 class RecordedEvent(BaseModel):
     """A reported event, not a rules-validated move."""
     action_type: str = Field(min_length=1, description=f"One of: {', '.join(ACTION_TYPES)}")
@@ -800,6 +855,8 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     Each event can also have from_zone, to_zone and cause. All are optional: give them only if the
     user said so or it is clear, and do not ask for them. For Throne Room on Smithy, record
     PLAY Smithy from HAND and later PLAY Smithy from IN_PLAY, both with cause Throne Room.
+    King's Court is the same with two plays from IN_PLAY; Tiara and Practice are like Throne Room.
+    When Flagship or Daimyo repeats a card, only the second play has it as the cause.
     Split cards that came from different places into separate events. Loot comes from
     NON_SUPPLY. TRASH from SUPPLY means the player never gained the card (Lurker); if it was
     gained and then trashed (Watchtower), record GAIN, then TRASH from DISCARD.
