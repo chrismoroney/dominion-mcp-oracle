@@ -487,6 +487,49 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.run_sql('SELECT role, COUNT(*) FROM gamekingdomcards GROUP BY role ORDER BY role'),
                          [('DIVINE_WIND', 10), (None, 11)])
 
+    def divine_wind_game(self, switch_turn, omens=5):
+        """Ten turns each. Bob, who plays second, removes the last Sun token on switch_turn."""
+        self.add_cards(*(f'New {n}' for n in range(10)))
+        self.rising_sun_kingdom('Divine Wind', 'Practice')
+        self.event('Alice', 'BUY', 'Card 0')
+        self.event('Bob', 'BUY', 'Card 0')
+        self.event('Bob', 'PLAY', 'Poet', turn=switch_turn, quantity=omens)
+        self.assertNotIn('WARNING', call('set_kingdom_cards', 'G-1', [f'New {n}' for n in range(10)], divine_wind=True))
+        for player in ('Alice', 'Bob'):
+            self.event(player, 'BUY', 'New 0', turn=10)
+            self.event(player, 'BUY', 'Practice', turn=10)
+        self.finish()
+
+    def available(self, player):
+        with oracle.get_db_connection() as conn, conn.cursor() as cur:
+            return {row['name']: row['available'] for row in oracle.kingdom_card_history(cur, player, False)}
+
+    def test_divine_wind_piles_out_briefly_are_left_out(self):
+        # Alice had the new piles on turns 7 to 10, and Bob on turns 6 to 10.
+        self.divine_wind_game(6)
+        alice, bob = self.available('P001'), self.available('P002')
+        self.assertIn('Card 1', alice)
+        self.assertIn('Card 1', bob)  # turns 1 to 5
+        self.assertNotIn('New 0', alice)  # even though she bought it
+        self.assertNotIn('New 1', alice)
+        self.assertEqual((bob['New 0'], bob['New 1']), (1, 1))
+        self.assertEqual(alice['Practice (Event)'], 1)
+        self.assertNotIn('New 0', call('get_favorite_cards', 'Alice'))
+        self.assertIn('New 0: bought in 1 of 1', call('get_favorite_cards', 'Bob'))
+
+    def test_divine_wind_replacing_the_first_piles_early(self):
+        self.divine_wind_game(5)
+        self.assertIn('Card 0', self.available('P001'))  # turns 1 to 5
+        bob = self.available('P002')
+        self.assertNotIn('Card 0', bob)  # turns 1 to 4
+        self.assertIn('New 1', bob)
+        self.assertEqual(bob['Practice (Event)'], 1)
+
+    def test_divine_wind_without_enough_recorded_omens_counts_every_pile(self):
+        self.divine_wind_game(9, omens=4)
+        for player in ('P001', 'P002'):
+            self.assertLessEqual({'Card 1', 'New 0', 'New 1', 'Practice (Event)'}, set(self.available(player)))
+
     def test_events_and_prophecies_in_reports(self):
         self.rising_sun_kingdom('Bureaucracy', 'Practice')
         self.event('Alice', 'BUY', 'Practice')

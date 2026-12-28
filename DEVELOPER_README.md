@@ -208,6 +208,8 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
   from `SET_ASIDE` with cause Riverboat.
 - **Divine Wind:** when it becomes active, record the ten new piles with `divine_wind=True`. They
   get the role `DIVINE_WIND`, and the original piles stay recorded.
+  Favorites and win rates count such a game for a card only if its pile was out for at least 5 of
+  that player's turns (`MIN_TURNS_AVAILABLE`), bought or not.
 - **Events:** BUY the Event, then record its effects with the Event as the cause. They appear in
   favorites and win rates marked "(Event)".
 - **Debt** is not recorded, like coins.
