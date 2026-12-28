@@ -237,7 +237,15 @@ def count_starting_sun_tokens(cur, game_id: str) -> int | None:
     cur.execute("SELECT COUNT(*) FROM gameplayers WHERE game_id = %s;", (game_id,))
     return SUN_TOKENS.get(cur.fetchone()[0])
 
-def describe_prophecy_recording(prophecy: str) -> str:
+def describe_prophecy_recording(cur, game_id: str, prophecy: str) -> str:
+    if prophecy == "Divine Wind":
+        cur.execute("SELECT COUNT(*) FROM gamekingdomcards WHERE game_id = %s AND role = 'DIVINE_WIND';", (game_id,))
+        recorded = cur.fetchone()[0]
+        if recorded >= KINGDOM_SIZE:
+            return "The old Kingdom piles are gone, and the ten new ones are already recorded."
+        if recorded:
+            return (f"The old Kingdom piles are gone, and {recorded} of the ten new ones are recorded. Ask for the "
+                    "rest and add them with set_kingdom_cards and divine_wind=True.")
     return f"{PROPHECY_RECORDING.get(prophecy, '')} Give {prophecy} as the cause of anything it makes happen.".strip()
 
 def describe_sun_tokens(cur, game_id: str, plays: dict[str, int]) -> str:
@@ -261,7 +269,7 @@ def describe_sun_tokens(cur, game_id: str, plays: dict[str, int]) -> str:
         return f" {prophecy} has {left} Sun token{'s' if left != 1 else ''} left."
     if left + removed > 0:
         return (f" The last Sun token is gone, so {prophecy} is now active for the rest of the game. "
-                f"{describe_prophecy_recording(prophecy)}")
+                f"{describe_prophecy_recording(cur, game_id, prophecy)}")
     return ""
 
 def check_extra_turn(extra_turn: int) -> None:
@@ -1335,7 +1343,7 @@ def get_prophecy_status(game_id: str) -> str:
         if start is None:
             lines.append(f"{removed} Sun tokens removed. The starting number is only known for 2 to 6 players.")
         elif active:
-            lines.append(f"Active: {active}. {describe_prophecy_recording(prophecy)}")
+            lines.append(f"Active: {active}. {describe_prophecy_recording(cur, game_id, prophecy)}")
         else:
             lines.append(f"Not active yet: {start - removed} of {start} Sun tokens left.")
         if by_player:
