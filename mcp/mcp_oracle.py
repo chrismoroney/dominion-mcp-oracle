@@ -112,6 +112,34 @@ OPPONENT_CHOICE_CARDS = ("Bishop",)
 # that was already played normally, so only the second play has them as its cause.
 REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "Tiara": 2, "Practice": 2, "Flagship": 1, "Daimyo": 1}
 
+# Omens remove a Sun token from the game's Prophecy each time they are played.
+OMENS = ("Kitsune", "Mountain Shrine", "Poet", "River Shrine", "Rustic Village", "Tea House")
+SUN_TOKENS = {2: 5, 3: 8, 4: 10, 5: 12, 6: 13}  # by number of players
+
+# How to record each Prophecy once it is active.
+PROPHECY_RECORDING = {
+    "Approaching Army": "It only adds coins, so there is nothing extra to record.",
+    "Biding Time": "Record cards still in hand at Clean-up as SET_ASIDE from HAND instead of CLEANUP, and as DRAW "
+                   "from SET_ASIDE at the start of that player's next turn. The starting hand is the hand before that.",
+    "Bureaucracy": "Record each extra Copper as a GAIN.",
+    "Divine Wind": "The old Kingdom piles are gone. Ask for the ten new ones and record them with set_kingdom_cards "
+                   "and divine_wind=True.",
+    "Enlightenment": "For a Treasure played in the Action phase, record the PLAY, then the DRAW with that Treasure as "
+                     "the cause.",
+    "Flourishing Trade": "It only changes costs and Buys, so there is nothing extra to record.",
+    "Good Harvest": "It only adds coins and Buys, so there is nothing extra to record.",
+    "Great Leader": "It only adds Actions, so there is nothing extra to record.",
+    "Growth": "Record each cheaper card as a GAIN.",
+    "Harsh Winter": "It only moves Debt, so there is nothing extra to record.",
+    "Kind Emperor": "Record a GAIN to HAND at the start of each turn, and one right now for the player who removed the "
+                    "last Sun token.",
+    "Panic": "Record Treasures discarded from play as RETURN from IN_PLAY, since they leave the deck.",
+    "Progress": "Record gained cards, including bought ones, with to_zone DECK_TOP.",
+    "Rapid Expansion": "Record gained and bought Actions and Treasures with to_zone SET_ASIDE, then as PLAY from "
+                       "SET_ASIDE on that player's next turn.",
+    "Sickness": "At the start of each turn, record a GAIN of a Curse to DECK_TOP or a DISCARD from HAND.",
+}
+
 def refuse_one_sided_pass(actions, correction: bool) -> None:
     """A pass recorded for one player only would take a card from one deck and never add it to another."""
     if not correction and any(action in ("PASS", "RECEIVE") for action in actions):
@@ -197,6 +225,45 @@ def check_platinum_colony(cur, game_id: str, card_ids) -> None:
         raise ValueError(f"{game_id} is set up without Platinum and Colony, but this includes {' and '.join(found)}. "
                          "Check with the user; if the game does use them, call set_platinum_colony first.")
 
+def find_prophecies(cur, game_id: str) -> list[str]:
+    cur.execute("""
+        SELECT c.name FROM gamekingdomcards k JOIN cards c ON c.card_id = k.card_id
+        WHERE k.game_id = %s AND c.rules_text = 'Prophecy' ORDER BY c.name;
+    """, (game_id,))
+    return [row[0] for row in cur.fetchall()]
+
+def count_starting_sun_tokens(cur, game_id: str) -> int | None:
+    """Sun tokens the Prophecy starts with, or None for a number of players the rules do not cover."""
+    cur.execute("SELECT COUNT(*) FROM gameplayers WHERE game_id = %s;", (game_id,))
+    return SUN_TOKENS.get(cur.fetchone()[0])
+
+def describe_prophecy_recording(prophecy: str) -> str:
+    return f"{PROPHECY_RECORDING.get(prophecy, '')} Give {prophecy} as the cause of anything it makes happen.".strip()
+
+def describe_sun_tokens(cur, game_id: str, plays: dict[str, int]) -> str:
+    """Says how many Sun tokens are left after these just-recorded plays (card ID to quantity), or "" without Omens."""
+    cur.execute("SELECT card_id FROM cards WHERE name = ANY(%s) AND card_id = ANY(%s);", (list(OMENS), list(plays)))
+    removed = sum(plays[row[0]] for row in cur.fetchall())
+    if not removed:
+        return ""
+    prophecies, start = find_prophecies(cur, game_id), count_starting_sun_tokens(cur, game_id)
+    if len(prophecies) != 1:
+        return (" NOTE: an Omen was played, but this game does not have exactly one Prophecy recorded. Ask the user "
+                "which one it is and add it with set_kingdom_cards.")
+    if start is None:
+        return ""
+    cur.execute("""
+        SELECT COALESCE(SUM(e.quantity), 0) FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+        WHERE e.game_id = %s AND e.action_type = 'PLAY' AND c.name = ANY(%s);
+    """, (game_id, list(OMENS)))
+    left, prophecy = start - int(cur.fetchone()[0]), prophecies[0]
+    if left > 0:
+        return f" {prophecy} has {left} Sun token{'s' if left != 1 else ''} left."
+    if left + removed > 0:
+        return (f" The last Sun token is gone, so {prophecy} is now active for the rest of the game. "
+                f"{describe_prophecy_recording(prophecy)}")
+    return ""
+
 def check_extra_turn(extra_turn: int) -> None:
     if extra_turn < 0:
         raise ValueError(f"extra_turn must be 0 (normal turn) or higher, got {extra_turn}.")
@@ -277,7 +344,8 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
     """Per Kingdom card: games it was available, games bought, copies bought, and wins.
 
     One "game" is one player in one game. Games where the player has no recorded BUY are
-    left out, since an unlogged game would look like a choice not to buy.
+    left out, since an unlogged game would look like a choice not to buy. Events count too, but
+    not the card set aside for Riverboat, which nobody can buy.
     """
     cur.execute("""
         WITH bought AS (
@@ -291,17 +359,17 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
               AND (%(include_unfinished)s OR g.winning_score IS NOT NULL)
               AND EXISTS (SELECT 1 FROM bought b WHERE b.game_id = gp.game_id AND b.player_id = gp.player_id)
         )
-        SELECT c.name,
+        SELECT c.name || CASE WHEN c.rules_text = 'Event' THEN ' (Event)' ELSE '' END AS name,
                COUNT(*) AS available,
                COUNT(b.copies) AS bought_in,
                COALESCE(SUM(b.copies), 0) AS copies,
                COUNT(*) FILTER (WHERE p.won AND b.copies IS NOT NULL) AS wins_with,
                COUNT(*) FILTER (WHERE p.won AND b.copies IS NULL) AS wins_without
         FROM played p
-        JOIN gamekingdomcards k ON k.game_id = p.game_id
+        JOIN gamekingdomcards k ON k.game_id = p.game_id AND k.role IS DISTINCT FROM 'RIVERBOAT'
         JOIN cards c ON c.card_id = k.card_id
         LEFT JOIN bought b ON b.game_id = p.game_id AND b.player_id = p.player_id AND b.card_id = k.card_id
-        GROUP BY c.card_id, c.name;
+        GROUP BY c.card_id, c.name, c.rules_text;
     """, {'player_id': player_id, 'include_unfinished': include_unfinished})
     return cur.fetchall()
 
@@ -348,7 +416,7 @@ def get_favorite_cards(player_identifier: str, limit: int = 5, include_unfinishe
                     f"{'any game' if include_unfinished else 'finished games'}.")
         # Adding one bought and one not-bought game keeps 1 of 1 from outranking 9 of 10.
         bought.sort(key=lambda row: (-(row['bought_in'] + 1) / (row['available'] + 2), -row['copies'], row['name']))
-        lines = [f"Favorite Kingdom cards for {player_id}, by how often they buy it when available:"]
+        lines = [f"Favorite Kingdom cards and Events for {player_id}, by how often they buy it when available:"]
         for place, row in enumerate(bought[:max(limit, 1)], start=1):
             few = " - few games" if row['available'] < SMALL_SAMPLE else ""
             lines.append(f"  {place}. {row['name']}: bought in {rate(row['bought_in'], row['available'])} games, "
@@ -443,7 +511,8 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     Covers events with a recorded cause on this player's own turns, in finished and
     unfinished games, split by whether they happened to the player or to opponents. Cards
     that only affect their owner, such as Moat, Monkey and Pirate, are also counted on other
-    players' turns. Corsair and
+    players' turns. Events and Prophecies are listed too, marked as such; a Prophecy belongs to
+    no one, so it is counted for the player it happened to. Corsair and
     Blockade hurt players on their own turns, so those are shown for the player who was hurt, as
     "from an opponent's copy"; whose copy it was is not recorded, so do not guess. Set
     cause to one card's name to see only that card. The cause is optional when recording,
@@ -455,7 +524,7 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     def analyze(cur, player_id):
         cause_id = resolve_card_id(cur, cause) if cause else None
         cur.execute("""
-            SELECT cause.name AS cause,
+            SELECT cause.name AS cause, cause.rules_text AS cause_kind,
                    CASE WHEN (cause.name = 'Corsair' AND e.action_type = 'TRASH' AND e.player_id = e.active_player_id)
                           OR (cause.name = 'Blockade' AND e.action_type = 'GAIN' AND c.name = 'Curse'
                               AND e.player_id = e.active_player_id AND e.to_zone IS DISTINCT FROM 'SET_ASIDE')
@@ -465,9 +534,10 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
                    SUM(e.quantity) AS total, COUNT(DISTINCT e.game_id) AS games
             FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
             JOIN cards c ON c.card_id = e.card_id
-            WHERE CASE WHEN cause.name = ANY(%s) THEN e.player_id ELSE e.active_player_id END = %s
+            WHERE CASE WHEN cause.name = ANY(%s) OR cause.rules_text = 'Prophecy'
+                       THEN e.player_id ELSE e.active_player_id END = %s
               AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
-            GROUP BY cause.name, side, e.action_type, c.name
+            GROUP BY cause.name, cause.rules_text, side, e.action_type, c.name
             ORDER BY cause.name, side DESC, total DESC, e.action_type, c.name;
         """, (player_id, list(OWN_EFFECT_CARDS), player_id, cause_id))
         rows = cur.fetchall()
@@ -479,7 +549,8 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
         for row in rows:
             if row['cause'] != current:
                 current = row['cause']
-                lines.append(f"{current}:")
+                kind = f" ({row['cause_kind']})" if row['cause_kind'] in LANDSCAPES else ""
+                lines.append(f"{current}{kind}:")
             lines.append(f"  - {row['side']}: {row['action_type']} {row['total']}x {row['name']}"
                          f" in {row['games']} game{'s' if row['games'] != 1 else ''}")
         return "\n".join(lines)
@@ -684,6 +755,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
     it does not validate Dominion rules. Finished games are refused unless the user is
     correcting one, in which case set correction=True. For an extra turn (e.g. from
     Outpost) keep the same turn_number and set extra_turn=1, or 2 for a second one.
+    If a Shadow card (Alley, Fishmonger, Ninja, Ronin, Tanuki) was played from the deck, use
+    log_ordered_events instead, since this tool takes played cards out of the hand.
     """
     conn = get_db_connection()
     cur = conn.cursor()
@@ -766,10 +839,11 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
                 if quantity > 0:
                     log_event('CLEANUP', card_id, quantity)
 
+        sun_tokens = describe_sun_tokens(cur, game_id, played_actions) if played_actions else ""
         conn.commit()
         warning = (" WARNING: no Treasures were listed, so Treasure plays were inferred from the "
                    "cost of the buys and may be too low. Confirm with the user.") if inferred else ""
-        return f"Successfully logged full {describe_turn(turn_number, actual_player_id, None, extra_turn)} for {actual_player_id}.{warning}"
+        return f"Successfully logged full {describe_turn(turn_number, actual_player_id, None, extra_turn)} for {actual_player_id}.{warning}{sun_tokens}"
         
     except Exception as e:
         conn.rollback()
@@ -824,8 +898,10 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
         cause_id = resolve_card_id(cur, cause) if cause else None
         insert_events(cur, game_id, player_id, turn_number, [(action, card_id, quantity, zone, cause_id, destination)],
                       repeat, active_id, extra_turn)
+        sun_tokens = describe_sun_tokens(cur, game_id, {card_id: quantity}) if action == "PLAY" else ""
         conn.commit()
-        return f"Successfully logged {action} for {player_id}, {describe_turn(turn_number, player_id, active_id, extra_turn)}."
+        return (f"Successfully logged {action} for {player_id}, "
+                f"{describe_turn(turn_number, player_id, active_id, extra_turn)}.{sun_tokens}")
     except Exception as e:
         conn.rollback()
         return f"Failed to log event: {e}"
@@ -872,6 +948,13 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     IN_PLAY and Province from HAND, both because of Island; Native Village: SET_ASIDE from DECK. These
     cards still belong to the player and count in final decks. When they go to the hand (Native
     Village, Haven, Blockade), record DRAW from SET_ASIDE.
+
+    Shadow cards (Alley, Fishmonger, Ninja, Ronin, Tanuki) can be played from the deck: record PLAY from
+    DECK, with no DRAW. For Throne Room on one, the first play is from DECK and the second from IN_PLAY.
+    Riverboat: on the next turn, record PLAY of the set-aside card from SET_ASIDE, with cause Riverboat.
+    Events: record BUY of the Event, then what it did with the Event as the cause. For Foresight, record
+    SET_ASIDE from DECK, and DRAW from SET_ASIDE after the CLEANUP. Debt is not recorded.
+    Omens remove Sun tokens; the result says how many are left and when the Prophecy becomes active.
     """
     if not events:
         return "No events supplied; nothing recorded."
@@ -890,8 +973,14 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
                         for action, zone, destination, event in zip(actions, zones, destinations, events)]
             check_platinum_colony(cur, game_id, [card_id for _, card_id, *_ in prepared])
             insert_events(cur, game_id, player_id, turn_number, prepared, repeat, active_id, extra_turn)
+            plays = {}
+            for action, card_id, quantity, *_ in prepared:
+                if action == "PLAY":
+                    plays[card_id] = plays.get(card_id, 0) + quantity
+            sun_tokens = describe_sun_tokens(cur, game_id, plays) if plays else ""
         conn.commit()
-        return f"Recorded {len(events)} ordered events for {player_id} in {game_id}, {describe_turn(turn_number, player_id, active_id, extra_turn)}."
+        return (f"Recorded {len(events)} ordered events for {player_id} in {game_id}, "
+                f"{describe_turn(turn_number, player_id, active_id, extra_turn)}.{sun_tokens}")
     except Exception as e:
         conn.rollback()
         return f"Failed to log ordered events: {e}"
@@ -1067,24 +1156,84 @@ KINGDOM_SIZE = 10
 NEVER_IN_KINGDOM = ("Basic Supply", "Basic Prosperity Supply", "Loot")
 LANDSCAPES = ("Event", "Trait", "Prophecy")
 
+def check_kingdom(cur, game_id: str) -> str:
+    """Describes anything unusual about the recorded setup, or returns ""."""
+    cur.execute("""
+        SELECT c.name, c.rules_text, c.is_attack, k.role FROM gamekingdomcards k
+        JOIN cards c ON c.card_id = k.card_id WHERE k.game_id = %s;
+    """, (game_id,))
+    rows = cur.fetchall()
+    piles = {role: [row for row in rows if row['rules_text'] not in LANDSCAPES and row['role'] == role]
+             for role in (None, 'RIVERBOAT', 'DIVINE_WIND')}
+    names = {row['name'] for role in (None, 'DIVINE_WIND') for row in piles[role]}
+    prophecies = sorted(row['name'] for row in rows if row['rules_text'] == 'Prophecy')
+    # The card set aside for Riverboat can be an Omen itself.
+    omens = sorted((names | {row['name'] for row in piles['RIVERBOAT']}) & set(OMENS))
+    army = "Approaching Army" in prophecies
+    size = KINGDOM_SIZE + army
+    problems = []
+    if len(piles[None]) != size:
+        problems.append(f"the game now has {len(piles[None])} Kingdom cards, not counting Events, Traits and "
+                        f"Prophecies. " + (f"With Approaching Army it should have {size}" if army
+                                           else f"Most games have {size}"))
+    if army and not any(row['is_attack'] for row in piles[None]):
+        problems.append("Approaching Army adds an Attack pile, but no Attack is recorded")
+    if piles['DIVINE_WIND'] and len(piles['DIVINE_WIND']) != KINGDOM_SIZE:
+        problems.append(f"{len(piles['DIVINE_WIND'])} Divine Wind piles are recorded instead of {KINGDOM_SIZE}")
+    if len(prophecies) > 1:
+        problems.append(f"a game has one Prophecy, but these are recorded: {', '.join(prophecies)}")
+    if omens and not prophecies:
+        problems.append(f"{', '.join(omens)} needs a Prophecy, but none is recorded")
+    if prophecies and not omens:
+        problems.append(f"{', '.join(prophecies)} is recorded, but no Omen that would bring it about")
+    if "Riverboat" in names and not piles['RIVERBOAT']:
+        problems.append("the card set aside for Riverboat is not recorded")
+    if piles['RIVERBOAT'] and "Riverboat" not in names:
+        problems.append("a card is set aside for Riverboat, but Riverboat is not in the Kingdom")
+    warning = f" WARNING: {'; '.join(problems)}. Check with the user." if problems else ""
+    start = count_starting_sun_tokens(cur, game_id)
+    if omens and len(prophecies) == 1 and start and not piles['DIVINE_WIND']:
+        warning += f" {prophecies[0]} starts with {start} Sun tokens."
+    return warning
+
 @mcp.tool()
-def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = False) -> str:
+def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = False,
+                      riverboat_card: str | None = None, divine_wind: bool = False) -> str:
     """Logs the 10 Kingdom cards, plus any Events, Traits and Prophecies in the game.
 
     Leave out basic cards such as Copper and Province. Platinum and Colony are set with
     start_smart_game or set_platinum_colony. Adds to the cards already recorded; set
     replace=True to correct the list by recording only these. Warns, without refusing,
-    if the game does not have 10 Kingdom cards: ask the user whether that is right.
+    if the setup looks unusual, e.g. not 10 Kingdom cards: ask the user whether that is right.
+
+    Rising Sun: a game with an Omen (Kitsune, Mountain Shrine, Poet, River Shrine, Rustic
+    Village, Tea House) has one Prophecy; include it. Approaching Army adds an 11th Kingdom
+    pile, an Attack. For Riverboat, give the unused card set aside for it as riverboat_card,
+    not in kingdom_cards. If Divine Wind becomes active during the game, record the ten new
+    piles with divine_wind=True; the original piles stay recorded, and replace=True then
+    replaces only the new ones.
     """
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             card_ids = [resolve_card_id(cur, card_name) for card_name in kingdom_cards]
+            riverboat_id = resolve_card_id(cur, riverboat_card) if riverboat_card else None
+            if riverboat_id:
+                card_ids.append(riverboat_id)
+            if not card_ids:
+                raise ValueError("No cards supplied.")
             if find_platinum_colony(cur, card_ids):
                 raise ValueError("Platinum and Colony are not Kingdom cards. Leave them out of this list and use "
                                  "set_platinum_colony to say whether the game includes them.")
+            if divine_wind and riverboat_id:
+                raise ValueError("Record the card set aside for Riverboat in a separate call, without divine_wind.")
+            if divine_wind and "Divine Wind" not in find_prophecies(cur, game_id):
+                raise ValueError(f"Divine Wind is not the Prophecy recorded for {game_id}. Check with the user, and "
+                                 "record it first if it is.")
             if replace:
-                cur.execute("DELETE FROM gamekingdomcards WHERE game_id = %s;", (game_id,))
+                cur.execute("""
+                    DELETE FROM gamekingdomcards WHERE game_id = %s AND (role IS NOT DISTINCT FROM 'DIVINE_WIND') = %s;
+                """, (game_id, divine_wind))
             cur.execute("SELECT card_id FROM gamekingdomcards WHERE game_id = %s;", (game_id,))
             recorded = [row[0] for row in cur.fetchall()]
             cur.execute("SELECT card_id, name, rules_text FROM cards WHERE card_id = ANY(%s);", ([*recorded, *card_ids],))
@@ -1092,23 +1241,69 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = Fa
             wrong = sorted({cards[card_id][0] for card_id in card_ids if cards[card_id][1] in NEVER_IN_KINGDOM})
             if wrong:
                 raise ValueError(f"Not Kingdom cards: {', '.join(wrong)}. Leave out basic cards and Loot.")
-            repeated = sorted({cards[card_id][0] for card_id in card_ids if [*recorded, *card_ids].count(card_id) > 1})
+            if riverboat_id and cards[riverboat_id][1] in LANDSCAPES:
+                raise ValueError(f"{cards[riverboat_id][0]} cannot be set aside for Riverboat; it is not an Action card.")
+            repeated = sorted({cards[card_id][0] for card_id in card_ids
+                               if card_id in recorded or card_ids.count(card_id) > 1})
             if repeated:
                 raise ValueError(f"Listed twice or already recorded: {', '.join(repeated)}. List only new cards, or "
                                  "set replace=True with the full list.")
             for valid_id in card_ids:
-                cur.execute("INSERT INTO gamekingdomcards (game_id, card_id) VALUES (%s, %s);", (game_id, valid_id))
+                role = "RIVERBOAT" if valid_id == riverboat_id else "DIVINE_WIND" if divine_wind else None
+                cur.execute("INSERT INTO gamekingdomcards (game_id, card_id, role) VALUES (%s, %s, %s);",
+                            (game_id, valid_id, role))
+            warning = check_kingdom(cur, game_id)
         conn.commit()
-        kingdom = sum(rules_text not in LANDSCAPES for _, rules_text in cards.values())
-        warning = "" if kingdom == KINGDOM_SIZE else (
-            f" WARNING: the game now has {kingdom} Kingdom cards, not counting Events, Traits and Prophecies. "
-            f"Most games have {KINGDOM_SIZE}. Check with the user.")
-        return f"Successfully logged {len(kingdom_cards)} kingdom cards for {game_id}.{warning}"
+        return f"Successfully logged {len(card_ids)} kingdom cards for {game_id}.{warning}"
     except Exception as e:
         conn.rollback()
         return f"Error: {e}"
     finally:
         conn.close()
+
+@mcp.tool()
+def get_prophecy_status(game_id: str) -> str:
+    """Shows a game's Prophecy: Sun tokens left, who removed them, and when it became active.
+
+    Counted from the recorded plays of Omens, so a missed or duplicated play makes it wrong.
+    If it differs from the tokens on the table, check the recorded Omen plays with the user.
+    """
+    def analyze(cur, _):
+        cur.execute("SELECT 1 FROM games WHERE game_id = %s;", (game_id,))
+        if not cur.fetchone():
+            return f"Game {game_id} was not found."
+        prophecies, start = find_prophecies(cur, game_id), count_starting_sun_tokens(cur, game_id)
+        cur.execute("""
+            SELECT e.player_id, p.first_name, e.turn_number, e.extra_turn, e.active_player_id, c.name, e.quantity
+            FROM gameevents e JOIN cards c ON c.card_id = e.card_id JOIN players p ON p.player_id = e.player_id
+            WHERE e.game_id = %s AND e.action_type = 'PLAY' AND c.name = ANY(%s) ORDER BY e.event_id;
+        """, (game_id, list(OMENS)))
+        plays = cur.fetchall()
+        if len(prophecies) != 1:
+            recorded = f"{len(prophecies)} Prophecies recorded" if prophecies else "no Prophecy recorded"
+            return f"{game_id} has {recorded} and {sum(play['quantity'] for play in plays)} Omen plays."
+        prophecy, removed, by_player, active = prophecies[0], 0, {}, None
+        for play in plays:
+            # Omens still being played after the last token do nothing to the Prophecy.
+            taken = play['quantity'] if start is None else min(play['quantity'], start - removed)
+            removed += taken
+            who = f"{play['first_name']} ({play['player_id']})"
+            if taken:
+                by_player[who] = by_player.get(who, 0) + taken
+            if active is None and removed == start:
+                turn = describe_turn(play['turn_number'], play['player_id'], play['active_player_id'], play['extra_turn'])
+                active = f"{who} removed the last Sun token with {play['name']} on {turn}"
+        lines = [f"Prophecy in {game_id}: {prophecy}."]
+        if start is None:
+            lines.append(f"{removed} Sun tokens removed. The starting number is only known for 2 to 6 players.")
+        elif active:
+            lines.append(f"Active: {active}. {describe_prophecy_recording(prophecy)}")
+        else:
+            lines.append(f"Not active yet: {start - removed} of {start} Sun tokens left.")
+        if by_player:
+            lines.append("Sun tokens removed: " + ", ".join(f"{who} {count}" for who, count in by_player.items()) + ".")
+        return "\n".join(lines)
+    return run_analysis(None, analyze)
 
 @mcp.tool()
 def set_platinum_colony(game_id: str, uses_platinum_colony: bool) -> str:

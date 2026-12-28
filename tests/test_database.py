@@ -410,6 +410,106 @@ class DatabaseTests(unittest.TestCase):
         result = call('get_player_strategy', 'Alice')
         self.assertIn('Added 1 Actions (0 Attacks) and 0 Treasures; trashed 3. Actions: 1 Witch', result)
 
+    def rising_sun_kingdom(self, *extra, **kwargs):
+        """Eight plain cards, two Omens, and the given Prophecies and other cards."""
+        self.add_cards(*(f'Card {n}' for n in range(8)), 'Poet', 'Kitsune', 'Riverboat', 'Ninja', 'Market')
+        self.add_cards('Kind Emperor', 'Bureaucracy', 'Divine Wind', 'Approaching Army', rules_text='Prophecy')
+        self.add_cards('Practice', rules_text='Event')
+        self.run_sql("UPDATE cards SET is_attack = TRUE WHERE name IN ('Kitsune', 'Ninja')")
+        return call('set_kingdom_cards', 'G-1', [*(f'Card {n}' for n in range(8)), 'Poet', 'Kitsune', *extra],
+                    replace=True, **kwargs)
+
+    def test_omens_count_down_to_the_prophecy(self):
+        result = self.rising_sun_kingdom('Kind Emperor')
+        self.assertNotIn('WARNING', result)
+        self.assertIn('Kind Emperor starts with 5 Sun tokens', result)
+        self.assertIn('has 4 Sun tokens left', self.event('Alice', 'PLAY', 'Poet'))
+        self.assertNotIn('Sun token', self.event('Alice', 'BUY', 'Kitsune'))
+        self.assertNotIn('Sun token', self.event('Alice', 'PLAY', 'Smithy'))
+        batch = [oracle.RecordedEvent(action_type='PLAY', card_identifier='Kitsune', quantity=1, cause='Throne Room',
+                                      from_zone=zone) for zone in ('HAND', 'IN_PLAY')]
+        self.assertIn('has 2 Sun tokens left', call('log_ordered_events', 'G-1', 'Bob', 1, batch))
+        self.assertIn('Not active yet: 2 of 5 Sun tokens left.\nSun tokens removed: Alice (P001) 1, Bob (P002) 2.',
+                      call('get_prophecy_status', 'G-1'))
+        last = call('log_complete_turn', 'G-1', 'Alice', 2, {'Poet': 3, 'Copper': 2}, {'Poet': 3, 'Copper': 0}, {})
+        self.assertIn('Kind Emperor is now active', last)
+        self.assertIn('GAIN to HAND', last)
+        self.assertNotIn('Sun token', self.event('Bob', 'PLAY', 'Poet', turn=2))
+        status = call('get_prophecy_status', 'G-1')
+        self.assertIn('Active: Alice (P001) removed the last Sun token with Poet on Turn 2', status)
+        self.assertIn('Sun tokens removed: Alice (P001) 3, Bob (P002) 2.', status)
+
+    def test_omen_without_a_prophecy(self):
+        self.assertIn('Kitsune, Poet needs a Prophecy', self.rising_sun_kingdom())
+        self.assertIn('does not have exactly one Prophecy', self.event('Alice', 'PLAY', 'Poet'))
+        self.assertIn('no Prophecy recorded and 1 Omen plays', call('get_prophecy_status', 'G-1'))
+        self.assertIn('not found', call('get_prophecy_status', 'G-9'))
+        self.assertIn('a game has one Prophecy', call('set_kingdom_cards', 'G-1', ['Kind Emperor', 'Bureaucracy']))
+
+    def test_approaching_army_adds_an_attack_pile(self):
+        self.assertIn('it should have 11', self.rising_sun_kingdom('Approaching Army'))
+        self.assertNotIn('WARNING', call('set_kingdom_cards', 'G-1', ['Ninja']))
+        self.run_sql('UPDATE cards SET is_attack = FALSE')
+        self.assertIn('no Attack is recorded', call('set_kingdom_cards', 'G-1', ['Practice']))
+
+    def test_riverboat_card_is_set_aside(self):
+        self.rising_sun_kingdom('Kind Emperor')
+        eight = [f'Card {n}' for n in range(8)]
+        kingdom = [*eight, 'Riverboat', 'Poet', 'Kind Emperor']
+        self.assertIn('set aside for Riverboat is not recorded', call('set_kingdom_cards', 'G-1', kingdom, replace=True))
+        self.assertNotIn('WARNING', call('set_kingdom_cards', 'G-1', [], riverboat_card='Market'))
+        self.assertIn('already recorded: Poet', call('set_kingdom_cards', 'G-1', [], riverboat_card='Poet'))
+        no_omen = [*eight, 'Riverboat', 'Ninja', 'Kind Emperor']
+        self.assertIn('no Omen', call('set_kingdom_cards', 'G-1', no_omen, replace=True, riverboat_card='Market'))
+        self.assertNotIn('WARNING', call('set_kingdom_cards', 'G-1', no_omen, replace=True, riverboat_card='Kitsune'))
+        call('set_kingdom_cards', 'G-1', kingdom, replace=True, riverboat_card='Market')
+        for card in ('Gold', 'Practice'):
+            self.assertIn('Error', call('set_kingdom_cards', 'G-1', [], riverboat_card=card))
+        self.assertIn('No cards supplied', call('set_kingdom_cards', 'G-1', []))
+        self.assertIn('Successfully', self.event('Alice', 'PLAY', 'Market', cause='Riverboat', from_zone='SET_ASIDE'))
+        self.event('Alice', 'BUY', 'Riverboat')
+        self.finish()
+        rates = call('get_card_win_rates')
+        self.assertIn('Riverboat: won 1 of 1', rates)
+        self.assertNotIn('Market', rates)
+        self.assertNotIn('Market', call('finish_game', 'G-1', 'Alice', {'Alice': 30, 'Bob': 20}, {'Alice': 1, 'Bob': 2}))
+
+    def test_divine_wind_replaces_the_kingdom(self):
+        self.add_cards(*(f'New {n}' for n in range(11)))
+        new = [f'New {n}' for n in range(10)]
+        self.rising_sun_kingdom('Kind Emperor')
+        self.assertIn('not the Prophecy recorded', call('set_kingdom_cards', 'G-1', new, divine_wind=True))
+        self.assertNotIn('WARNING', call('set_kingdom_cards', 'G-1', [
+            *(f'Card {n}' for n in range(8)), 'Poet', 'Kitsune', 'Divine Wind'], replace=True))
+        self.assertIn('9 Divine Wind piles are recorded instead of 10',
+                      call('set_kingdom_cards', 'G-1', new[:9], divine_wind=True))
+        self.assertNotIn('WARNING', call('set_kingdom_cards', 'G-1', [*new[:9], 'New 10'], replace=True, divine_wind=True))
+        self.assertEqual(self.run_sql('SELECT role, COUNT(*) FROM gamekingdomcards GROUP BY role ORDER BY role'),
+                         [('DIVINE_WIND', 10), (None, 11)])
+
+    def test_events_and_prophecies_in_reports(self):
+        self.rising_sun_kingdom('Bureaucracy', 'Practice')
+        self.event('Alice', 'BUY', 'Practice')
+        self.event('Alice', 'PLAY', 'Smithy', cause='Practice', quantity=2)
+        self.event('Bob', 'GAIN', 'Silver', active_player='Alice', cause='Witch')
+        self.event('Bob', 'GAIN', 'Copper', active_player='Alice', cause='Bureaucracy')
+        alice = call('get_card_effects', 'Alice')
+        self.assertIn('Practice (Event):\n  - self: PLAY 2x Smithy', alice)
+        self.assertNotIn('Bureaucracy', alice)
+        self.assertIn('Bureaucracy (Prophecy):\n  - self: GAIN 1x Copper', call('get_card_effects', 'Bob'))
+        self.finish()
+        self.assertIn('Practice (Event): bought in 1 of 1', call('get_favorite_cards', 'Alice'))
+
+    def test_shadow_cards_played_from_the_deck(self):
+        self.rising_sun_kingdom('Kind Emperor')
+        for zone in ('DECK', 'IN_PLAY'):
+            self.assertIn('Successfully', self.event('Alice', 'PLAY', 'Ninja', cause='Throne Room', from_zone=zone))
+        self.assertIn('Throne Room doubled 1 card: Ninja 1x', call('get_repeated_cards', 'Alice'))
+        self.assertIn('PLAY: 1x Ninja (from deck, because of Throne Room)', call('get_turn_log', 'G-1', 1))
+
+    def test_every_prophecy_has_recording_advice(self):
+        self.assertEqual(len(oracle.PROPHECY_RECORDING), 15)
+
     def test_database_rejects_broken_rows(self):
         for row in (('G-1', 'P001', 1, 'PLAY', 'NOPE'), ('G-1', 'P001', 0, 'PLAY', 'B027'),
                     ('G-1', 'P001', 1, 'play', 'B027'), ('G-1', None, 1, 'PLAY', 'B027')):

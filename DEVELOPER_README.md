@@ -187,6 +187,31 @@ When they return to the hand, record `DRAW` from `SET_ASIDE`.
 `get_card_effects` credits cards that only affect their owner (Moat, Monkey, Pirate and the
 others in `OWN_EFFECT_CARDS`) to that player on any turn. Whose Corsair or Blockade hurt a player is not recorded. No migration is required.
 
+## Rising Sun
+
+These need `migrations/005_kingdom_roles.sql`, applied after 004 and before restarting Claude
+Desktop with the updated server (the previous server also works with it applied):
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/005_kingdom_roles.sql
+```
+
+- **Omens and Prophecies:** list the Prophecy in `set_kingdom_cards`. Sun tokens are not stored:
+  every recorded PLAY of a card in `OMENS` removes one, from a start of 5, 8, 10, 12 or 13 for
+  2 to 6 players. The recording tools say how many are left, and when the last one goes they say
+  how to record that Prophecy (`PROPHECY_RECORDING`). `get_prophecy_status(game_id)` shows the
+  same at any time, with who removed the tokens.
+- **Shadow cards** played from the deck: PLAY from `DECK`, with no DRAW, using
+  `log_ordered_events`. Where they are in the deck is not tracked.
+- **Riverboat:** pass its set-aside card as `riverboat_card`. It is stored with the role
+  `RIVERBOAT` and left out of favorites and win rates. Each later turn, record PLAY of that card
+  from `SET_ASIDE` with cause Riverboat.
+- **Divine Wind:** when it becomes active, record the ten new piles with `divine_wind=True`. They
+  get the role `DIVINE_WIND`, and the original piles stay recorded.
+- **Events:** BUY the Event, then record its effects with the Event as the cause. They appear in
+  favorites and win rates marked "(Event)".
+- **Debt** is not recorded, like coins.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
