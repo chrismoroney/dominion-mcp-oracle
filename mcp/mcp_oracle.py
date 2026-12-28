@@ -331,6 +331,7 @@ def get_player_stats(player_identifier: str) -> str:
     return f"Player {actual_player_id} Stats:\n- Games Played: {row['games_played']}\n- Wins: {row['wins']} ({win_rate:.1f}% Win Rate)\n- Avg Score: {format(row['avg_score'], '.1f') if row['avg_score'] is not None else 'unknown'} VP"
 
 SMALL_SAMPLE = 5  # Fewer games than this is flagged as too few to rely on.
+MIN_TURNS_AVAILABLE = 5  # Divine Wind games count for a card only if its pile was out this many of a player's turns.
 
 # Shares of Action cards among the Actions and Treasures a player added to their deck.
 BIG_MONEY_MAX_ACTION_SHARE = 0.25
@@ -346,9 +347,39 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
     One "game" is one player in one game. Games where the player has no recorded BUY are
     left out, since an unlogged game would look like a choice not to buy. Events count too, but
     not the card set aside for Riverboat, which nobody can buy.
+
+    When Divine Wind replaced the Kingdom, a game counts for a card only if its pile was out for at
+    least MIN_TURNS_AVAILABLE of the player's turns, bought or not: leaving out only the unbought
+    ones would make every card look more popular. The switch is found from the recorded Omen plays;
+    if they do not add up to it, every pile counts.
     """
     cur.execute("""
-        WITH bought AS (
+        WITH omens AS (
+            SELECT e.game_id, e.turn_number, e.event_id, COALESCE(e.active_player_id, e.player_id) AS player_id,
+                   SUM(e.quantity) OVER (PARTITION BY e.game_id ORDER BY e.event_id) AS removed
+            FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+            WHERE e.action_type = 'PLAY' AND c.name = ANY(%(omens)s)
+              AND e.game_id IN (SELECT game_id FROM gamekingdomcards WHERE role = 'DIVINE_WIND')
+        ), wind AS (
+            SELECT DISTINCT ON (o.game_id) o.game_id, o.turn_number, o.player_id, gp.seat_order
+            FROM omens o
+            JOIN gameplayers gp ON gp.game_id = o.game_id AND gp.player_id = o.player_id
+            JOIN unnest(%(player_counts)s::int[], %(tokens)s::int[]) AS sun(players, tokens)
+              ON sun.players = (SELECT COUNT(*) FROM gameplayers n WHERE n.game_id = o.game_id)
+            WHERE o.removed >= sun.tokens
+            ORDER BY o.game_id, o.event_id
+        ), pile_turns AS (
+            -- The player who removed the last token, and those after them, had the new piles that same turn.
+            SELECT game_id, player_id, switch_turn - 1 AS old_turns, last_turn - switch_turn + 1 AS new_turns
+            FROM (
+                SELECT w.game_id, gp.player_id,
+                       w.turn_number + CASE WHEN gp.player_id = w.player_id OR gp.seat_order > w.seat_order
+                                            THEN 0 ELSE 1 END AS switch_turn,
+                       (SELECT MAX(e.turn_number) FROM gameevents e WHERE e.game_id = w.game_id
+                          AND COALESCE(e.active_player_id, e.player_id) = gp.player_id) AS last_turn
+                FROM wind w JOIN gameplayers gp ON gp.game_id = w.game_id
+            ) switches
+        ), bought AS (
             SELECT game_id, player_id, card_id, SUM(quantity) AS copies
             FROM gameevents WHERE action_type = 'BUY' AND quantity > 0
             GROUP BY game_id, player_id, card_id
@@ -369,8 +400,13 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
         JOIN gamekingdomcards k ON k.game_id = p.game_id AND k.role IS DISTINCT FROM 'RIVERBOAT'
         JOIN cards c ON c.card_id = k.card_id
         LEFT JOIN bought b ON b.game_id = p.game_id AND b.player_id = p.player_id AND b.card_id = k.card_id
+        LEFT JOIN pile_turns t ON t.game_id = p.game_id AND t.player_id = p.player_id
+        WHERE t.game_id IS NULL OR c.rules_text = ANY(%(landscapes)s)
+           OR CASE WHEN k.role = 'DIVINE_WIND' THEN t.new_turns ELSE t.old_turns END >= %(min_turns)s
         GROUP BY c.card_id, c.name, c.rules_text;
-    """, {'player_id': player_id, 'include_unfinished': include_unfinished})
+    """, {'player_id': player_id, 'include_unfinished': include_unfinished, 'omens': list(OMENS),
+          'player_counts': list(SUN_TOKENS), 'tokens': list(SUN_TOKENS.values()), 'landscapes': list(LANDSCAPES),
+          'min_turns': MIN_TURNS_AVAILABLE})
     return cur.fetchall()
 
 def classify_strategy(actions: int, treasures: int) -> str:
@@ -407,7 +443,8 @@ def get_favorite_cards(player_identifier: str, limit: int = 5, include_unfinishe
     A favorite is a card the player buys in a large share of the games where it was
     available, not the one with the most copies. Cards seen in few games rank lower.
     Counts BUY events only, in finished games unless include_unfinished is true.
-    Basic cards such as Silver and Province are excluded. Simulated games count too.
+    Basic cards such as Silver and Province are excluded. Simulated games count too. When Divine
+    Wind replaced the Kingdom, piles that were out for only a few turns are left out for that game.
     """
     def analyze(cur, player_id):
         bought = [row for row in kingdom_card_history(cur, player_id, include_unfinished) if row['bought_in']]
@@ -431,7 +468,8 @@ def get_card_win_rates(player_identifier: str | None = None, min_games: int = 1)
 
     Covers one player, or every player if player_identifier is omitted. Only games with
     the card in the Kingdom count. min_games hides cards bought in fewer games. Ordered
-    by games bought in. A shared win counts as a win. Simulated games count too. This
+    by games bought in. A shared win counts as a win. Simulated games count too. When Divine
+    Wind replaced the Kingdom, piles out for only a few turns are left out for that game. This
     shows which cards go along with winning, not that a card causes wins.
     """
     def analyze(cur, player_id):
