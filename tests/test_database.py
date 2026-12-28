@@ -487,6 +487,19 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.run_sql('SELECT role, COUNT(*) FROM gamekingdomcards GROUP BY role ORDER BY role'),
                          [('DIVINE_WIND', 10), (None, 11)])
 
+    def test_divine_wind_stops_asking_for_recorded_piles(self):
+        new = [f'New {n}' for n in range(10)]
+        self.add_cards(*new)
+        self.rising_sun_kingdom('Divine Wind')
+        self.assertIn('Ask for the ten new ones', self.event('Alice', 'PLAY', 'Poet', quantity=5))
+        self.assertIn('Ask for the ten new ones', call('get_prophecy_status', 'G-1'))
+        call('set_kingdom_cards', 'G-1', new[:4], divine_wind=True)
+        self.assertIn('4 of the ten new ones are recorded. Ask for the rest', call('get_prophecy_status', 'G-1'))
+        call('set_kingdom_cards', 'G-1', new[4:], divine_wind=True)
+        status = call('get_prophecy_status', 'G-1')
+        self.assertIn('ten new ones are already recorded', status)
+        self.assertNotIn('Ask for', status)
+
     def divine_wind_game(self, switch_turn, omens=5):
         """Ten turns each. Bob, who plays second, removes the last Sun token on switch_turn."""
         self.add_cards(*(f'New {n}' for n in range(10)))
