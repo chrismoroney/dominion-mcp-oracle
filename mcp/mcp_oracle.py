@@ -103,18 +103,26 @@ def normalize_action(action_type: str) -> str:
     raise ValueError(f"Unknown action type '{action_type}'.{hint} Use one of: {', '.join(ACTION_TYPES)}.")
 
 # These only ever affect their owner, sometimes on another player's turn.
-OWN_EFFECT_CARDS = ("Diplomat", "Mapmaker", "Moat", "Monkey", "Pirate", "Shield", "Stowaway", "Watchtower")
+OWN_EFFECT_CARDS = ("Abundance", "Buried Treasure", "Cage", "Diplomat", "Doubloons", "Gondola", "Jewelled Egg", "Mapmaker",
+                    "Moat", "Monkey", "Pirate", "Search", "Secluded Shrine", "Shield", "Stowaway", "Watchtower",
+                    "Wealthy Village")
+
+# Whether an event belongs to the player it happened to, whoever's turn it was. Takes OWN_EFFECT_CARDS.
+# Cutthroat and Siren also attack, but the Loot from Cutthroat and the trashing for Siren are the owner's.
+# Traits and Prophecies belong to no one. Frigate discards count for the player hurt; their owner is saved separately.
+OWN_EFFECT_SQL = """(cause.name = ANY(%s) OR cause.rules_text IN ('Prophecy', 'Trait')
+    OR (cause.name, e.action_type) IN (('Cutthroat', 'GAIN'), ('Siren', 'TRASH'), ('Frigate', 'DISCARD')))"""
 
 # Opponents choose for themselves whether to trash a card when someone plays these.
 OPPONENT_CHOICE_CARDS = ("Bishop",)
 
-# These hurt opponents later, on the opponents' own turns, so whose card it was is saved separately.
-# Corsair trashes a Silver or Gold they play; Blockade gives them a Curse.
-LASTING_ATTACKS = {"Corsair": "TRASH", "Blockade": "GAIN"}
+# These hurt opponents later, usually on the opponents' own turns, so whose card it was is saved separately.
+# Corsair trashes a Silver or Gold they play; Blockade gives them a Curse; Frigate makes them discard after an Action.
+LASTING_ATTACKS = {"Corsair": "TRASH", "Blockade": "GAIN", "Frigate": "DISCARD"}
 
 # How many plays with this cause make up one repeated card. Flagship and Daimyo repeat a card
 # that was already played normally, so only the second play has them as its cause.
-REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "Tiara": 2, "Practice": 2, "Flagship": 1, "Daimyo": 1}
+REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "King's Cache": 3, "Tiara": 2, "Practice": 2, "Flagship": 1, "Daimyo": 1}
 
 # Omens remove a Sun token from the game's Prophecy each time they are played.
 OMENS = ("Kitsune", "Mountain Shrine", "Poet", "River Shrine", "Rustic Village", "Tea House")
@@ -312,30 +320,41 @@ def insert_player_events(cur, game_id: str, turn_number: int,
               from_zone, cause_card_id, to_zone, cause_player_id))
 
 def is_lasting_hit(cause: str | None, action: str, card: str, to_zone: str | None, own_turn: bool) -> bool:
-    """Whether an opponent's Corsair or Blockade did this. Blockade also gains and sets aside its owner's own card."""
-    return (own_turn and LASTING_ATTACKS.get(cause) == action
+    """Whether an opponent's Corsair, Blockade or Frigate did this.
+
+    Blockade also gains and sets aside its owner's own card. Frigate also hurts players who play an
+    Action on someone else's turn.
+    """
+    return ((own_turn or cause == "Frigate") and LASTING_ATTACKS.get(cause) == action
             and (cause != "Blockade" or (card == "Curse" and to_zone != "SET_ASIDE")))
 
-def find_lasting_attackers(cur, game_id: str, victim_id: str, turn_number: int, cause_id: str) -> list[tuple[str, str]]:
-    """Other players (ID, name) whose latest turn before this one ended with this card staying in play."""
+def find_lasting_attackers(cur, game_id: str, victim_id: str, active_id: str, turn_number: int, extra_turn: int,
+                           cause_id: str) -> list[tuple[str, str]]:
+    """Other players (ID, name) with this card still in play: it stayed at the end of their latest turn, or the
+    player whose turn it is (when that is not the victim) has played it this turn."""
     cur.execute("""
         SELECT DISTINCT s.player_id, p.first_name, gp.seat_order
         FROM gameevents s
         JOIN gameplayers gp ON gp.game_id = s.game_id AND gp.player_id = s.player_id
-        JOIN gameplayers victim ON victim.game_id = s.game_id AND victim.player_id = %(victim)s
+        JOIN gameplayers active ON active.game_id = s.game_id AND active.player_id = %(active)s
         JOIN players p ON p.player_id = s.player_id
-        WHERE s.game_id = %(game)s AND s.action_type = 'STAY_IN_PLAY' AND s.card_id = %(cause)s
+        WHERE s.game_id = %(game)s AND s.card_id = %(cause)s
           AND s.player_id = s.active_player_id AND s.player_id <> %(victim)s
-          AND s.turn_number = %(turn)s - CASE WHEN gp.seat_order > victim.seat_order THEN 1 ELSE 0 END
-          AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = s.game_id
-                                AND e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
+          AND CASE WHEN s.player_id = %(active)s
+              THEN s.action_type = 'PLAY' AND s.turn_number = %(turn)s AND s.extra_turn = %(extra)s
+              ELSE s.action_type = 'STAY_IN_PLAY'
+                AND s.turn_number = %(turn)s - CASE WHEN gp.seat_order > active.seat_order THEN 1 ELSE 0 END
+                AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = s.game_id
+                                      AND e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
+              END
         ORDER BY gp.seat_order;
-    """, {'game': game_id, 'victim': victim_id, 'turn': turn_number, 'cause': cause_id})
+    """, {'game': game_id, 'victim': victim_id, 'active': active_id, 'turn': turn_number, 'extra': extra_turn,
+          'cause': cause_id})
     return [(row[0], row[1]) for row in cur.fetchall()]
 
 def settle_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_number: int,
-                         events: list[tuple]) -> tuple[list[tuple], str]:
-    """Checks the reported owners of Corsair and Blockade, and fills one in when only one opponent has it in play.
+                         extra_turn: int, events: list[tuple]) -> tuple[list[tuple], str]:
+    """Checks the reported owners of Corsair, Blockade and Frigate, and fills one in when only one opponent has it in play.
 
     Each event is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id).
     Returns them with a message about what was filled in or is still unknown.
@@ -351,11 +370,12 @@ def settle_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn
         hit = is_lasting_hit(cause, action, names.get(card_id), to_zone, player_id == active_id)
         if owner_id and not hit:
             raise ValueError("cause_player is only for a card trashed to an opponent's Corsair or a Curse from an opponent's "
-                             f"Blockade, on {player_id}'s own turn. Otherwise leave it out.")
+                             f"Blockade, on {player_id}'s own turn, or a discard to an opponent's Frigate. Otherwise leave "
+                             "it out.")
         if owner_id == player_id:
             raise ValueError(f"{player_id} cannot be hurt by their own {cause}. Check whose it was, or leave out cause_player.")
         if hit and not owner_id:
-            found = find_lasting_attackers(cur, game_id, player_id, turn_number, cause_id)
+            found = find_lasting_attackers(cur, game_id, player_id, active_id, turn_number, extra_turn, cause_id)
             if len(found) == 1:
                 owner_id = found[0][0]
                 note = (f" Saved as {found[0][1]} ({owner_id})'s {cause}, since no other opponent has one recorded as "
@@ -583,7 +603,8 @@ def get_player_strategy(player_identifier: str) -> str:
             JOIN cards c ON c.card_id = e.card_id
             LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
             WHERE e.player_id = %s AND e.action_type IN ('BUY', 'GAIN', 'TRASH')
-              AND (e.active_player_id IS NULL OR e.active_player_id = e.player_id OR cause.name = ANY(%s))
+              AND (e.active_player_id IS NULL OR e.active_player_id = e.player_id OR cause.name = ANY(%s)
+                   OR (cause.name, e.action_type) = ('Cutthroat', 'GAIN'))
               AND NOT (e.action_type = 'TRASH' AND cause.name IS NOT DISTINCT FROM 'Corsair')
             GROUP BY e.game_id, g.date_played, gp.placement, c.card_id
             ORDER BY g.date_played, e.game_id, added DESC, c.name;
@@ -620,10 +641,10 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
 
     Covers events with a recorded cause on this player's own turns, in finished and
     unfinished games, split by whether they happened to the player or to opponents. Cards
-    that only affect their owner, such as Moat, Monkey and Pirate, are also counted on other
-    players' turns. Events and Prophecies are listed too, marked as such; a Prophecy belongs to
-    no one, so it is counted for the player it happened to. Corsair and
-    Blockade hurt players on their own turns. Those count for the card's owner, and are also shown for
+    that only affect their owner, such as Moat, Monkey and Search, are also counted on other
+    players' turns. Events, Traits and Prophecies are listed too, marked as such; a Trait or Prophecy
+    belongs to no one, so it is counted for the player it happened to. Corsair, Blockade and
+    Frigate hurt players on their own turns. Those count for the card's owner, and are also shown for
     the player who was hurt, as from the owner's copy. If the owner was not recorded, they are shown only
     for the player who was hurt, as "from an opponent's copy"; do not guess whose it was. Set
     cause to one card's name to see only that card. The cause is optional when recording,
@@ -634,12 +655,13 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     """
     def analyze(cur, player_id):
         cause_id = resolve_card_id(cur, cause) if cause else None
-        cur.execute("""
+        cur.execute(f"""
             SELECT cause.name AS cause, cause.rules_text AS cause_kind,
                    CASE WHEN e.cause_player_id = %s THEN 'opponents'
                         WHEN (cause.name = 'Corsair' AND e.action_type = 'TRASH' AND e.player_id = e.active_player_id)
                           OR (cause.name = 'Blockade' AND e.action_type = 'GAIN' AND c.name = 'Curse'
                               AND e.player_id = e.active_player_id AND e.to_zone IS DISTINCT FROM 'SET_ASIDE')
+                          OR (cause.name = 'Frigate' AND e.action_type = 'DISCARD')
                         THEN 'self, from ' || COALESCE(owner.first_name, 'an opponent') || '''s copy'
                         WHEN e.player_id = %s THEN 'self' ELSE 'opponents' END AS side,
                    e.action_type, c.name,
@@ -647,7 +669,7 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
             FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
             JOIN cards c ON c.card_id = e.card_id
             LEFT JOIN players owner ON owner.player_id = e.cause_player_id
-            WHERE (CASE WHEN cause.name = ANY(%s) OR cause.rules_text = 'Prophecy'
+            WHERE (CASE WHEN {OWN_EFFECT_SQL}
                         THEN e.player_id ELSE e.active_player_id END = %s OR e.cause_player_id = %s)
               AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
             GROUP BY cause.name, cause.rules_text, side, e.action_type, c.name
@@ -675,8 +697,8 @@ def get_repeated_cards(player_identifier: str | None = None) -> str:
     """Counts how often players doubled or tripled a card, e.g. Smithy with King's Court.
 
     Covers one player, or every player if player_identifier is omitted, in finished and
-    unfinished games. Counts Throne Room, King's Court, Tiara, Practice, Flagship and Daimyo.
-    A card played three times by King's Court counts once, as tripled. When one of these cards
+    unfinished games. Counts Throne Room, King's Court, King's Cache, Tiara, Practice, Flagship
+    and Daimyo. A card played three times by King's Court counts once, as tripled. When one of these cards
     repeats another, each is counted: King's Court on King's Court on three Monuments is one
     King's Court and three Monuments tripled. Only plays recorded with their cause can be
     counted, so these are minimum counts: say so. Simulated games count too.
@@ -733,14 +755,15 @@ class RecordedEvent(BaseModel):
     cause: str | None = Field(default=None, description=(
         "The card, Event, Trait or Prophecy that caused this, e.g. Witch for a Curse gained. Only if known."))
     cause_player: str | None = Field(default=None, description=(
-        "Whose Corsair or Blockade it was, when an opponent's hurt this player on their own turn. Only if the user said "
+        "Whose Corsair, Blockade or Frigate it was, when an opponent's hurt this player later. Only if the user said "
         "so; it is filled in when only one opponent has one in play. Leave out for every other card."))
 
 
 def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
     """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
 
-    Never looks back further than the turn before, so gaps in the log do not show stale cards.
+    Never looks back further than the turn before, so gaps in the log do not show stale cards. Leaves out
+    cards that left play on another player's turn: a trashed Search or Cage, and Cutthroats once they gave Loot.
     """
     cur.execute("""
         WITH events AS (
@@ -749,14 +772,24 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
             WHERE e.game_id = %(game)s AND gp.seat_order IS NOT NULL
               AND (e.turn_number, gp.seat_order, e.extra_turn) <
                   (%(turn)s, (SELECT seat_order FROM gameplayers WHERE game_id = %(game)s AND player_id = %(player)s), %(extra)s)
+        ), recent AS (
+            SELECT e.*, c.name, cause.name AS cause FROM events e JOIN cards c ON c.card_id = e.card_id
+            LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
+            WHERE e.player_id = %(player)s
+              AND e.position >= (%(turn)s - 1, (SELECT seat_order FROM gameplayers
+                                                WHERE game_id = %(game)s AND player_id = %(player)s), 0)
+              AND e.position >= COALESCE((SELECT position FROM events WHERE active_player_id = %(player)s
+                                          ORDER BY position DESC LIMIT 1), e.position)
+        ), stayed AS (
+            SELECT r.name, SUM(r.quantity) - COALESCE((
+                SELECT SUM(gone.quantity) FROM recent gone WHERE gone.name = r.name AND gone.active_player_id <> %(player)s
+                  AND gone.from_zone = 'IN_PLAY' AND gone.action_type <> 'PLAY'), 0) AS quantity
+            FROM recent r WHERE r.action_type = 'STAY_IN_PLAY' GROUP BY r.name
         )
-        SELECT c.name, SUM(e.quantity) FROM events e JOIN cards c ON c.card_id = e.card_id
-        WHERE e.player_id = %(player)s AND e.action_type = 'STAY_IN_PLAY'
-          AND e.position >= (%(turn)s - 1, (SELECT seat_order FROM gameplayers
-                                            WHERE game_id = %(game)s AND player_id = %(player)s), 0)
-          AND e.position >= COALESCE((SELECT position FROM events WHERE active_player_id = %(player)s
-                                      ORDER BY position DESC LIMIT 1), e.position)
-        GROUP BY c.name ORDER BY c.name;
+        SELECT name, quantity FROM stayed
+        WHERE quantity > 0 AND NOT (name = 'Cutthroat' AND EXISTS (
+            SELECT 1 FROM recent WHERE action_type = 'GAIN' AND cause = 'Cutthroat' AND active_player_id <> %(player)s))
+        ORDER BY name;
     """, {'game': game_id, 'turn': turn_number, 'player': player_id, 'extra': extra_turn})
     return ", ".join(f"{quantity}x {name}" for name, quantity in cur.fetchall())
 
@@ -1007,7 +1040,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     SET_ASIDE). Give it only when that is unusual and known, e.g. a card gained to HAND
     because of Artisan. For a card put on the bottom of the deck, record TOPDECK to DECK_BOTTOM.
 
-    cause_player is only for Corsair and Blockade, which hurt players on their own turns: whose card
+    cause_player is only for Corsair, Blockade and Frigate, which hurt players on their own turns: whose card
     it was. Give it if the user said so; if only one opponent has one in play, it is filled in.
     """
     conn = get_db_connection()
@@ -1024,7 +1057,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
         check_platinum_colony(cur, game_id, [card_id])
         cause_id = resolve_card_id(cur, cause) if cause else None
         owner_id = check_turn(cur, game_id, cause_player, turn_number, correction) if cause_player else None
-        events, owners = settle_attack_owners(cur, game_id, player_id, active_id, turn_number,
+        events, owners = settle_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn,
                                               [(action, card_id, quantity, zone, cause_id, destination, owner_id)])
         insert_events(cur, game_id, player_id, turn_number, events, repeat, active_id, extra_turn)
         sun_tokens = describe_sun_tokens(cur, game_id, {card_id: quantity}) if action == "PLAY" else ""
@@ -1078,12 +1111,19 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     cards still belong to the player and count in final decks. When they go to the hand (Native
     Village, Haven, Blockade), record DRAW from SET_ASIDE.
 
-    An opponent's Corsair or Blockade hurts players on their own turns: record TRASH of the Silver or Gold
-    from IN_PLAY because of Corsair, or GAIN of the Curse because of Blockade. Set cause_player to whose card
+    An opponent's Corsair, Blockade or Frigate hurts players on their own turns: record TRASH of the Silver or
+    Gold from IN_PLAY because of Corsair, GAIN of the Curse because of Blockade, or DISCARD from HAND because of
+    Frigate. Set cause_player to whose card
     it was if the user said so; if only one opponent has one in play, it is filled in.
 
     Shadow cards (Alley, Fishmonger, Ninja, Ronin, Tanuki) can be played from the deck: record PLAY from
-    DECK, with no DRAW. For Throne Room on one, the first play is from DECK and the second from IN_PLAY.
+    DECK, with no DRAW.
+
+    Plunder: Loot is a GAIN from NON_SUPPLY because of the card that gave it. For what a Trait does, the
+    cause is the Trait. Cards set aside by Hasty, Patient, Prepare or Deliver go to SET_ASIDE, then PLAY,
+    DISCARD or DRAW from SET_ASIDE because of it. Following a Reckless card twice is one PLAY; when it is
+    discarded from play, record RETURN from IN_PLAY because of Reckless. For Inherited, record on turn 1 for
+    each player a GAIN of the card and a RETURN of the Copper or Estate it replaced, because of Inherited. For Throne Room on one, the first play is from DECK and the second from IN_PLAY.
     Riverboat: on the next turn, record PLAY of the set-aside card from SET_ASIDE, with cause Riverboat.
     Events: record BUY of the Event, then what it did with the Event as the cause. For Foresight, record
     SET_ASIDE from DECK, and DRAW from SET_ASIDE after the CLEANUP. Debt is not recorded.
@@ -1106,7 +1146,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
                          check_turn(cur, game_id, event.cause_player, turn_number, correction) if event.cause_player else None)
                         for action, zone, destination, event in zip(actions, zones, destinations, events)]
             check_platinum_colony(cur, game_id, [card_id for _, card_id, *_ in prepared])
-            prepared, owners = settle_attack_owners(cur, game_id, player_id, active_id, turn_number, prepared)
+            prepared, owners = settle_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn, prepared)
             insert_events(cur, game_id, player_id, turn_number, prepared, repeat, active_id, extra_turn)
             plays = {}
             for action, card_id, quantity, *_ in prepared:
@@ -1125,10 +1165,11 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
 
 @mcp.tool()
 def set_attack_owner(game_id: str, event_id: int, owner: str | None) -> str:
-    """Records or corrects whose Corsair or Blockade hurt a player, for one already recorded event.
+    """Records or corrects whose Corsair, Blockade or Frigate hurt a player, for one already recorded event.
 
     event_id is the number in brackets in get_turn_log. The event must be the TRASH because of
-    Corsair, or the Curse GAIN because of Blockade, on the hurt player's own turn. Use only what the
+    Corsair or the Curse GAIN because of Blockade, on the hurt player's own turn, or a DISCARD because of
+    Frigate. Use only what the
     user said; owner null clears it. Works for finished games too, and changes nothing else.
     """
     conn = get_db_connection()
@@ -1144,8 +1185,8 @@ def set_attack_owner(game_id: str, event_id: int, owner: str | None) -> str:
                 raise ValueError(f"Event {event_id} was not found in {game_id}.")
             player_id, active_id, action, card, to_zone, cause = row
             if not is_lasting_hit(cause, action, card, to_zone, player_id == active_id):
-                raise ValueError(f"Event {event_id} is {action} {card} for {player_id}, not something an opponent's Corsair or "
-                                 "Blockade did on their turn.")
+                raise ValueError(f"Event {event_id} is {action} {card} for {player_id}, not something an opponent's Corsair, "
+                                 "Blockade or Frigate did.")
             owner_id = resolve_player_id(cur, owner) if owner else None
             if owner_id:
                 cur.execute("SELECT 1 FROM gameplayers WHERE game_id = %s AND player_id = %s;", (game_id, owner_id))
@@ -1377,6 +1418,7 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = Fa
                       riverboat_card: str | None = None, divine_wind: bool = False) -> str:
     """Logs the 10 Kingdom cards, plus any Events, Traits and Prophecies in the game.
 
+    Which pile a Trait is on is not stored; keep it with add_game_note, e.g. "Cheap is on Smithy".
     Leave out basic cards such as Copper and Province. Platinum and Colony are set with
     start_smart_game or set_platinum_colony. Adds to the cards already recorded; set
     replace=True to correct the list by recording only these. Warns, without refusing,

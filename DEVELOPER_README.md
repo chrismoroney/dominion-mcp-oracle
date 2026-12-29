@@ -101,7 +101,7 @@ These only read the database. They use finished games (those with results from
   This is a rough estimate. The cutoffs are constants in `mcp/mcp_oracle.py`.
 
 - `get_repeated_cards(player_identifier)`: how often each player doubled or tripled a card with
-  Throne Room, King's Court, Tiara, Practice, Flagship or Daimyo (`REPEAT_CARDS`), and which
+  Throne Room, King's Court, King's Cache, Tiara, Practice, Flagship or Daimyo (`REPEAT_CARDS`), and which
   cards. Includes unfinished games. Only counts plays recorded with their cause.
 
 Favorites and win rates need the Kingdom to be recorded with `set_kingdom_cards`, and skip
@@ -188,7 +188,7 @@ When they return to the hand, record `DRAW` from `SET_ASIDE`.
 others in `OWN_EFFECT_CARDS`) to that player on any turn.
 No migration is required.
 
-### Whose Corsair or Blockade it was
+### Whose Corsair, Blockade or Frigate it was
 
 These need `migrations/006_attack_owner.sql`, applied after 005 and before restarting Claude
 Desktop with the updated server (the previous server also works with it applied):
@@ -204,6 +204,23 @@ card it was. `log_game_event` and `log_ordered_events` accept an optional `cause
 several, it stays blank and the result says why. `set_attack_owner(game_id, event_id, owner)` adds or
 corrects it later. `get_turn_log` shows the owner, and `get_card_effects` counts the event for the
 owner and shows it for the player who was hurt.
+
+## Plunder
+
+- **Loot:** GAIN from `NON_SUPPLY`, with the card that gave it as the cause.
+- **Traits:** list them in `set_kingdom_cards`. What a Trait does is recorded with the Trait as the
+  cause, and counts for the player it happened to. Which pile a Trait is on is not stored; keep it
+  with `add_game_note`.
+- **Set aside** by Hasty, Patient, Prepare or Deliver: `SET_ASIDE`, then PLAY, DISCARD or DRAW from
+  `SET_ASIDE` with it as the cause.
+- **Reckless:** following the card twice is one PLAY. When it is discarded from play, record RETURN
+  from `IN_PLAY` with cause Reckless, so calculated decks are right.
+- **Inherited:** on turn 1, record for each player a GAIN of the card and a RETURN of the Copper or
+  Estate it replaced, with cause Inherited. Calculated decks start from 7 Copper and 3 Estate.
+- **Not recorded:** cards left out of a shuffle by Avoid, and Fated cards put on top or bottom.
+
+`migrations/007_plunder_event_costs.sql` corrects the stored cost of Journey and Maelstrom from 3
+to 4. No tool uses these costs, so it can be applied at any time.
 
 ## Rising Sun
 
