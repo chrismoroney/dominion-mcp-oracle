@@ -711,8 +711,9 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
                 WHERE e.game_id = %s AND e.turn_number = %s ORDER BY e.event_id;
             """, (game_id, turn_number))
             rows = cur.fetchall()
+            empty = find_empty_turns(cur, game_id, turn_number)
             cur.execute("SELECT player_id, first_name FROM players WHERE player_id = ANY(%s);",
-                        (list({row[key] for row in rows for key in ('player_id', 'active_player_id')} - {None}),))
+                        (list({row[key] for row in rows for key in ('player_id', 'active_player_id')}.union(empty) - {None}),))
             names = {player_id: f"{first_name} ({player_id})" for player_id, first_name in cur.fetchall()}
             left_in_play = {turn: find_cards_left_in_play(cur, game_id, turn[0], turn_number, turn[1])
                             for turn in {(row['active_player_id'], row['extra_turn']) for row in rows} if turn[0]}
@@ -742,6 +743,9 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
         origin = describe_origin(row['from_zone'], row['to_zone'], row['cause_name'])
         log_output += (f"  - {row['action_type']}: {row['quantity']}x {row['card_name'] or 'Nothing'}{origin} "
                        f"[{row['event_id']}]\n")
+    if empty:
+        log_output += (f"\nNothing recorded for the turn of {', '.join(names.get(player, player) for player in empty)}: "
+                       "either they had no cards in hand, or the turn was not logged.\n")
     return log_output
 
 # ==========================================
@@ -887,6 +891,9 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
 
         sun_tokens = describe_sun_tokens(cur, game_id, played_actions) if played_actions else ""
         conn.commit()
+        if not draws and not any(quantity for cards in (hand, played, bought) for quantity in cards.values()):
+            return (f"Successfully checked {describe_turn(turn_number, actual_player_id, None, extra_turn)}: "
+                    f"{describe_empty_hand(actual_player_id)}")
         warning = (" WARNING: no Treasures were listed, so Treasure plays were inferred from the "
                    "cost of the buys and may be too low. Confirm with the user.") if inferred else ""
         return f"Successfully logged full {describe_turn(turn_number, actual_player_id, None, extra_turn)} for {actual_player_id}.{warning}{sun_tokens}"
@@ -1389,6 +1396,7 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
 
     Finished games are refused; set correction=True only if the user is correcting one.
     For an extra turn keep the same turn_number and set extra_turn=1 (2 for a second one).
+    An empty hand ({}) saves nothing, but the turn still counts.
     """
     conn = get_db_connection()
     try:
@@ -1404,6 +1412,8 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
                 cur.execute("INSERT INTO turnstartinghands (game_id, player_id, turn_number, card_id, quantity, extra_turn) VALUES (%s, %s, %s, %s, %s, %s);",
                             (game_id, player_id, turn_number, card_id, quantity, extra_turn))
         conn.commit()
+        if not any(quantity for _, quantity in cards):
+            return f"Successfully checked starting hand: {describe_empty_hand(player_id)}"
         return f"Successfully logged starting hand for {player_id}."
     except Exception as e:
         conn.rollback()
@@ -1521,18 +1531,55 @@ def remove_game_event(game_id: str, player_identifier: str, turn_number: int,
         conn.close()
 
 
+RECORDED_TURNS = """
+    SELECT player_id, turn_number FROM turnstartinghands
+    WHERE game_id = %(game)s AND extra_turn = 0
+    UNION
+    SELECT active_player_id, turn_number FROM gameevents
+    WHERE game_id = %(game)s AND extra_turn = 0 AND active_player_id IS NOT NULL
+"""
+
+def count_turns(recorded: dict[str, set[int]], seats: dict[str, int | None]) -> dict[str, int]:
+    """Counts turns from the recorded turn numbers and the seating order.
+
+    A turn that starts with an empty hand can leave nothing to record, but it still counts. Play goes
+    around the table, so everyone up to the seat of the last recorded turn had that turn too, and
+    the others had one fewer. Players without any recorded turn are left out, since their turns were
+    probably not logged. Without a full seating order, only recorded turns are counted.
+    """
+    if not recorded or any(seats.get(player_id) is None for player_id in {*seats, *recorded}):
+        return {player_id: len(turns) for player_id, turns in recorded.items()}
+    last_turn, last_seat = max((turn, seats[player_id]) for player_id, turns in recorded.items() for turn in turns)
+    return {player_id: last_turn - (seats[player_id] > last_seat) for player_id in recorded}
+
 def count_recorded_turns(cur, game_id: str) -> dict[str, int]:
-    """Counts each player's recorded turns, leaving out extra turns."""
-    cur.execute("""
-        SELECT player_id, COUNT(*) FROM (
-            SELECT player_id, turn_number FROM turnstartinghands
-            WHERE game_id = %s AND extra_turn = 0
-            UNION
-            SELECT active_player_id, turn_number FROM gameevents
-            WHERE game_id = %s AND extra_turn = 0 AND active_player_id IS NOT NULL
-        ) turns GROUP BY player_id;
-    """, (game_id, game_id))
-    return {row[0]: row[1] for row in cur.fetchall()}
+    """Counts each player's turns from the log, leaving out extra turns."""
+    cur.execute(f"SELECT player_id, turn_number FROM ({RECORDED_TURNS}) turns;", {'game': game_id})
+    recorded = {}
+    for player_id, turn_number in cur.fetchall():
+        recorded.setdefault(player_id, set()).add(turn_number)
+    cur.execute("SELECT player_id, seat_order FROM gameplayers WHERE game_id = %s;", (game_id,))
+    return count_turns(recorded, dict(cur.fetchall()))
+
+def find_empty_turns(cur, game_id: str, turn_number: int) -> list[str]:
+    """Players whose normal turn has passed without anything recorded, in seating order."""
+    cur.execute(f"""
+        WITH recorded AS (
+            SELECT t.player_id, t.turn_number, gp.seat_order FROM ({RECORDED_TURNS}) t
+            JOIN gameplayers gp ON gp.game_id = %(game)s AND gp.player_id = t.player_id
+        )
+        SELECT gp.player_id FROM gameplayers gp
+        WHERE gp.game_id = %(game)s
+          AND (%(turn)s, gp.seat_order) < (SELECT turn_number, seat_order FROM recorded
+                                           WHERE seat_order IS NOT NULL ORDER BY 1 DESC, 2 DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM recorded r WHERE r.player_id = gp.player_id AND r.turn_number = %(turn)s)
+        ORDER BY gp.seat_order;
+    """, {'game': game_id, 'turn': turn_number})
+    return [row[0] for row in cur.fetchall()]
+
+def describe_empty_hand(player_id: str) -> str:
+    return (f"{player_id} had no cards in hand, so there was nothing to save. The turn still counts: turns are worked "
+            "out from the seating order once a later turn is recorded.")
 
 def check_tiebreaks(scores: dict[str, int], ranks: dict[str, int], turns: dict[str, int]) -> None:
     """Among equal scores, fewer turns places higher and equal turns share the place.
@@ -1634,8 +1681,9 @@ def finish_game(game_id: str, winner_identifier: str | None,
     or IDs as keys. Does not replace reported scores, but rejects placements that contradict
     them. On equal scores, the player with fewer turns places higher; with equal
     turns they share the placement. Extra turns (e.g. from Outpost) do not count. For a shared win, give each winner placement 1 and
-    set winner_identifier to null. Turns are counted from the log; supply turns_taken,
-    without extra turns, for every player if the log is incomplete.
+    set winner_identifier to null. Turns are counted from the log and the seating order, so a turn
+    with an empty hand counts even though nothing was saved for it; supply turns_taken,
+    without extra turns, for every player if the end of the log is incomplete.
 
     final_decks maps players to their final cards, e.g. {"Chris": {"Copper": 7}}. While a
     player has none saved, the result lists a deck calculated from the log, which is NOT

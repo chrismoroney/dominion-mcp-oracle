@@ -127,6 +127,26 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('winner P002', self.finish((30, 30), (2, 1), 'Bob'))
         self.assertEqual(self.run_sql('SELECT winner_id, winning_score FROM games'), [('P002', 30)])
 
+    def test_turn_with_an_empty_hand_counts(self):
+        for player, turn in (('Alice', 1), ('Bob', 1), ('Alice', 2)):
+            self.event(player, 'BUY', 'Silver', turn=turn)
+        for result in (call('log_starting_hand', 'G-1', 'Bob', 2, {}), call('log_starting_hand', 'G-1', 'Bob', 2, {'Copper': 0}),
+                       call('log_complete_turn', 'G-1', 'Bob', 2, {}, {}, {})):
+            self.assertIn('P002 had no cards in hand', result)
+            self.assertNotIn('logged', result)
+        self.assertNotIn('Nothing recorded', call('get_turn_log', 'G-1', 2))
+        self.event('Alice', 'BUY', 'Silver', turn=3)
+        self.assertIn('Nothing recorded for the turn of Bob (P002)', call('get_turn_log', 'G-1', 2))
+        self.assertNotIn('Nothing recorded', call('get_turn_log', 'G-1', 1))
+        self.event('Bob', 'BUY', 'Silver', turn=3)
+        self.assertIn('with 3 and 3 turns, so they share', self.finish((30, 30), (2, 1), 'Bob'))
+        self.assertIn('shared win', self.finish((30, 30), (1, 1), None))
+
+    def test_later_seat_without_the_last_turn_had_one_fewer(self):
+        for player, turn in (('Alice', 1), ('Alice', 2), ('Bob', 2), ('Alice', 3)):
+            self.event(player, 'BUY', 'Silver', turn=turn)
+        self.assertIn('with 2 and 3 turns, so P002 places higher', self.finish((30, 30)))
+
     def test_shared_win_and_finished_game(self):
         self.assertIn('shared win', self.finish((30, 30), (1, 1), None, turns_taken={'Alice': 9, 'Bob': 9}))
         self.assertEqual(self.run_sql('SELECT winner_id, winning_score FROM games'), [(None, 30)])

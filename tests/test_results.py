@@ -25,10 +25,12 @@ class FakeCursor:
         sql = ' '.join(sql.split())
         if 'FROM games WHERE' in sql:
             self.rows = [('G-1',)]
+        elif 'seat_order FROM gameplayers' in sql:
+            self.rows = [('Alice', 1), ('Bob', 2)]
         elif 'FROM gameplayers' in sql:
             self.rows = [('Alice',), ('Bob',)]
         elif 'UNION' in sql:
-            self.rows = list(self.turns.items())
+            self.rows = [(player, turn) for player, last in self.turns.items() for turn in range(1, last + 1)]
         elif sql.startswith('UPDATE gameplayers'):
             self.players[params[4]] = params[:3]
         elif sql.startswith('UPDATE games'):
@@ -86,9 +88,17 @@ class FinishTests(unittest.TestCase):
         self.assert_rejected(self.finish('Alice', (30, 30), (1, 2), turns), 'share the same placement')
 
     def test_extra_turns_are_left_out_of_the_count(self):
-        cur = MagicMock()
-        oracle.count_recorded_turns(cur, 'G-1')
-        self.assertEqual(cur.execute.call_args.args[0].count('extra_turn = 0'), 2)
+        self.assertEqual(oracle.RECORDED_TURNS.count('extra_turn = 0'), 2)
+
+    def test_turns_are_counted_around_the_table(self):
+        seats = {'Alice': 1, 'Bob': 2, 'Cat': 3}
+        for recorded, counts in (({'Alice': {1, 2, 3}, 'Bob': {1, 3}, 'Cat': {1, 2}}, (3, 3, 2)),
+                                 ({'Alice': {1, 3}, 'Bob': {1}, 'Cat': {1, 2}}, (3, 2, 2)),
+                                 ({'Alice': {1}, 'Cat': {1, 2}}, (2, None, 2)), ({}, (None, None, None))):
+            with self.subTest(recorded=recorded):
+                turns = oracle.count_turns(recorded, seats)
+                self.assertEqual(tuple(turns.get(player) for player in seats), counts)
+        self.assertEqual(oracle.count_turns({'Alice': {1, 3}}, {'Alice': None, 'Bob': 1}), {'Alice': 2})
 
     def test_reported_turns_override_the_log(self):
         self.assertIn('winner Alice', self.finish('Alice', (30, 30), (1, 2), {'Alice': 12, 'Bob': 12},
