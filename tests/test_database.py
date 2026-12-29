@@ -313,6 +313,65 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('Monkey:\n  - self: DRAW 1x Copper', bob)
         self.assertNotIn('Corsair', bob)
 
+    def attackers(self, *cards):
+        """Carol joins as the third player."""
+        self.add_cards('Corsair', 'Blockade', *cards)
+        self.run_sql("INSERT INTO players (player_id, first_name) VALUES ('P003', 'Carol')")
+        self.run_sql("INSERT INTO gameplayers (game_id, player_id, seat_order) VALUES ('G-1', 'P003', 3)")
+
+    def owners(self):
+        return [row[0] for row in self.run_sql('SELECT cause_player_id FROM gameevents WHERE cause_card_id IS NOT NULL ORDER BY event_id')]
+
+    def test_attack_owner_is_filled_in_only_when_certain(self):
+        self.attackers()
+        hit = dict(from_zone='IN_PLAY', cause='Corsair')
+        self.assertIn('no opponent has one recorded', self.event('Alice', 'TRASH', 'Gold', **hit))
+        self.event('Alice', 'STAY_IN_PLAY', 'Corsair')  # her own never hurts her
+        self.assertIn("Saved as Alice (P001)'s Corsair", self.event('Bob', 'TRASH', 'Gold', **hit))
+        self.event('Bob', 'STAY_IN_PLAY', 'Corsair')
+        self.assertIn('Alice (P001) and Bob (P002) each have one', self.event('Carol', 'TRASH', 'Gold', **hit))
+        self.assertIn("Saved as Bob (P002)'s", self.event('Alice', 'TRASH', 'Gold', turn=2, **hit))
+        self.event('Alice', 'BUY', 'Silver', turn=2)  # her Corsair was discarded
+        self.assertNotIn('Saved', self.event('Bob', 'TRASH', 'Gold', turn=2, **hit))
+        self.event('Bob', 'STAY_IN_PLAY', 'Corsair', turn=2, extra_turn=1)
+        batch = [oracle.RecordedEvent(action_type='TRASH', card_identifier='Silver', quantity=1, **hit)]
+        self.assertIn("Saved as Bob (P002)'s", call('log_ordered_events', 'G-1', 'Carol', 2, batch))
+        self.event('Bob', 'BUY', 'Silver', turn=2, extra_turn=2)
+        self.assertIn('no opponent', call('log_ordered_events', 'G-1', 'Carol', 2, batch, repeat=True))
+        self.assertEqual(self.owners(), [None, 'P001', None, 'P002', None, 'P002', None])
+
+    def test_reported_attack_owner(self):
+        self.attackers('Watchtower')
+        curse = dict(from_zone='SUPPLY', cause='Blockade')
+        self.assertNotIn('NOTE', self.event('Alice', 'GAIN', 'Curse', cause_player='carol', **curse))
+        for refused, result in ((' own Blockade', self.event('Alice', 'GAIN', 'Curse', turn=2, cause_player='Alice', **curse)),
+                                ('not a player', self.event('Alice', 'GAIN', 'Curse', turn=2, cause_player='Zed', **curse)),
+                                ('only for', self.event('Bob', 'GAIN', 'Curse', active_player='Alice', cause='Witch', cause_player='Alice')),
+                                ('only for', self.event('Alice', 'BUY', 'Gold', cause_player='Bob'))):
+            self.assertIn('Failed', result)
+            self.assertIn(refused, result)
+        for ordinary in (self.event('Alice', 'GAIN', 'Silver', to_zone='SET_ASIDE', cause='Blockade'),
+                         self.event('Alice', 'TRASH', 'Curse', from_zone='DISCARD', cause='Watchtower')):
+            self.assertNotIn('NOTE', ordinary)
+        self.assertEqual(self.owners(), ['P003', None, None])
+        self.assertIn("GAIN: 1x Curse (from supply, because of Carol's Blockade)", call('get_turn_log', 'G-1', 1))
+        self.assertIn("  - self, from Carol's copy: GAIN 1x Curse", call('get_card_effects', 'Alice'))
+        self.assertEqual(call('get_card_effects', 'Carol').split('\n')[1:], ['Blockade:', '  - opponents: GAIN 1x Curse in 1 game'])
+        self.assertIn('No events', call('get_card_effects', 'Bob'))
+
+    def test_attack_owner_can_be_corrected(self):
+        self.attackers()
+        self.event('Alice', 'TRASH', 'Gold', cause='Corsair')
+        self.event('Alice', 'BUY', 'Gold')
+        hit, buy = (row[0] for row in self.run_sql('SELECT event_id FROM gameevents ORDER BY 1'))
+        self.assertIn("because of P002's Corsair", call('set_attack_owner', 'G-1', hit, 'Bob'))
+        for refused in (call('set_attack_owner', 'G-1', hit, 'Alice'), call('set_attack_owner', 'G-1', hit, 'Zed'),
+                        call('set_attack_owner', 'G-1', buy, 'Bob'), call('set_attack_owner', 'G-2', hit, 'Bob')):
+            self.assertIn('Failed', refused)
+        self.assertEqual(self.owners(), ['P002'])
+        self.assertIn('not recorded', call('set_attack_owner', 'G-1', hit, None))
+        self.assertEqual(self.owners(), [None])
+
     def test_card_effects(self):
         self.assertIn('No events with a recorded cause', call('get_card_effects', 'Alice'))
         self.event('Bob', 'GAIN', 'Curse', active_player='Alice', from_zone='SUPPLY', cause='Witch')

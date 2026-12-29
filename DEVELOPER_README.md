@@ -185,7 +185,25 @@ Village, Haven, Blockade). They still belong to the player, so calculated decks 
 When they return to the hand, record `DRAW` from `SET_ASIDE`.
 
 `get_card_effects` credits cards that only affect their owner (Moat, Monkey, Pirate and the
-others in `OWN_EFFECT_CARDS`) to that player on any turn. Whose Corsair or Blockade hurt a player is not recorded. No migration is required.
+others in `OWN_EFFECT_CARDS`) to that player on any turn.
+No migration is required.
+
+### Whose Corsair or Blockade it was
+
+These need `migrations/006_attack_owner.sql`, applied after 005 and before restarting Claude
+Desktop with the updated server (the previous server also works with it applied):
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/006_attack_owner.sql
+```
+
+These cards hurt opponents on the opponents' own turns, so `active_player_id` does not say whose
+card it was. `log_game_event` and `log_ordered_events` accept an optional `cause_player`, stored as
+`cause_player_id`. If it is left out and exactly one opponent has the card recorded as
+`STAY_IN_PLAY` on their latest turn, that opponent is saved and the result says so. With none or
+several, it stays blank and the result says why. `set_attack_owner(game_id, event_id, owner)` adds or
+corrects it later. `get_turn_log` shows the owner, and `get_card_effects` counts the event for the
+owner and shows it for the player who was hurt.
 
 ## Rising Sun
 
