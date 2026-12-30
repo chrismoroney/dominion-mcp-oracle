@@ -299,6 +299,8 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
   `active_player="Dad"`. Omitted, it is the player's own turn. NULL in the database means
   the row predates the migration.
 - **Extra turns:** keep the same `turn_number` and set `extra_turn=1` (2 for a second one).
+  If Journey or Outpost gave an extra turn but nothing was recorded for it, the player probably had
+  no cards in hand. `get_turn_log` then says so, and treats everything they had in play as gone.
 - **Seat order:** `start_smart_game` saves the order of `player_names`; list who goes
   first first.
 - **Ties:** on equal scores, fewer turns places higher (extra turns do not count), and

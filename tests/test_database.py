@@ -142,6 +142,35 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('with 3 and 3 turns, so they share', self.finish((30, 30), (2, 1), 'Bob'))
         self.assertIn('shared win', self.finish((30, 30), (1, 1), None))
 
+    def test_extra_turn_with_an_empty_hand_is_shown(self):
+        self.add_cards('Outpost', 'Wharf')
+        self.add_cards('Journey', rules_text='Event')
+        self.event('Alice', 'BUY', 'Journey')
+        self.event('Alice', 'STAY_IN_PLAY', 'Wharf')
+        self.assertIn('shows this extra turn', call('log_starting_hand', 'G-1', 'Alice', 1, {}, extra_turn=1))
+        missing = 'Nothing recorded for the extra turn (from Journey or Outpost) of '
+        self.assertNotIn('Nothing recorded', call('get_turn_log', 'G-1', 1))  # it may still be going on
+        self.event('Bob', 'PLAY', 'Outpost')
+        self.assertIn(missing + 'Alice (P001):', call('get_turn_log', 'G-1', 1))
+        self.event('Alice', 'PLAY', 'Copper', turn=2)
+        self.assertIn(missing + 'Alice (P001), Bob (P002):', call('get_turn_log', 'G-1', 1))
+        self.assertNotIn('Still in play', call('get_turn_log', 'G-1', 2))
+        # Once something is recorded for the extra turn, it is an ordinary one again.
+        self.event('Alice', 'STAY_IN_PLAY', 'Wharf', extra_turn=1)
+        self.assertIn(missing + 'Bob (P002):', call('get_turn_log', 'G-1', 1))
+        self.assertIn('Turn 1 (extra turn 1): 1x Wharf', call('get_turn_log', 'G-1', 1))
+        self.assertIn('Alice (P001), Turn 2: 1x Wharf', call('get_turn_log', 'G-1', 2))
+        self.event('Bob', 'BUY', 'Silver', turn=2)
+        self.assertIn('with 2 and 2 turns', self.finish((30, 30)))  # extra turns still do not count
+
+    def test_attack_owner_after_an_empty_extra_turn(self):
+        self.attackers('Frigate')
+        self.add_cards('Journey', rules_text='Event')
+        self.event('Alice', 'BUY', 'Journey')
+        self.event('Alice', 'STAY_IN_PLAY', 'Frigate')
+        self.event('Bob', 'DISCARD', 'Copper', from_zone='HAND', cause='Frigate')
+        self.assertEqual(self.owners(), [None])
+
     def test_later_seat_without_the_last_turn_had_one_fewer(self):
         for player, turn in (('Alice', 1), ('Alice', 2), ('Bob', 2), ('Alice', 3)):
             self.event(player, 'BUY', 'Silver', turn=turn)
