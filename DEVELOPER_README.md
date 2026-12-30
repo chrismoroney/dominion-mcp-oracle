@@ -207,10 +207,18 @@ owner and shows it for the player who was hurt.
 
 ## Plunder
 
+These need `migrations/008_trait_piles.sql`, applied after 007 and before restarting Claude Desktop
+with the updated server (the previous server also works with it applied):
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/008_trait_piles.sql
+```
+
 - **Loot:** GAIN from `NON_SUPPLY`, with the card that gave it as the cause.
 - **Traits:** list them in `set_kingdom_cards`. What a Trait does is recorded with the Trait as the
-  cause, and counts for the player it happened to. Which pile a Trait is on is not stored; keep it
-  with `add_game_note`.
+  cause, and counts for the player it happened to. Which pile it is on
+  is given as `trait_piles` (`{"Cheap": "Smithy"}`) and stored in `trait_pile_card_id` on the
+  Trait's row of `gamekingdomcards`. It can be added or corrected later; `get_game_notes` shows it.
 - **Set aside** by Hasty, Patient, Prepare or Deliver: `SET_ASIDE`, then PLAY, DISCARD or DRAW from
   `SET_ASIDE` with it as the cause.
 - **Reckless:** following the card twice is one PLAY. When it is discarded from play, record RETURN
@@ -233,7 +241,8 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
 
 - **Omens and Prophecies:** list the Prophecy in `set_kingdom_cards`. Sun tokens are not stored:
   every recorded PLAY of a card in `OMENS` removes one, from a start of 5, 8, 10, 12 or 13 for
-  2 to 6 players. The recording tools say how many are left, and when the last one goes they say
+  2 to 6 players. An Omen whose pile has the Trait Reckless removes two (`SUN_REMOVED_SQL`), so that
+  pile must be recorded. The recording tools say how many are left, and when the last one goes they say
   how to record that Prophecy (`PROPHECY_RECORDING`). `get_prophecy_status(game_id)` shows the
   same at any time, with who removed the tokens.
 - **Shadow cards** played from the deck: PLAY from `DECK`, with no DRAW, using

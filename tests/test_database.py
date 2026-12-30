@@ -567,6 +567,46 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('Active: Alice (P001) removed the last Sun token with Poet on Turn 2', status)
         self.assertIn('Sun tokens removed: Alice (P001) 3, Bob (P002) 2.', status)
 
+    def test_trait_piles(self):
+        self.add_cards('Cheap', 'Reckless', rules_text='Trait')
+        self.assertIn('which pile Cheap is on is not recorded', call('set_kingdom_cards', 'G-1', ['Cheap']))
+        self.assertIn('Cheap is on a pile that was not recorded', call('get_game_notes', 'G-1'))
+        result = call('set_kingdom_cards', 'G-1', [], trait_piles={'Cheap': 'Smithy', 'Reckless': 'Witches'})
+        self.assertIn('logged 1 kingdom cards for G-1. Cheap is on Smithy. Reckless is on Witch.', result)
+        self.assertNotIn('NOTE', result)
+        self.assertIn('Cheap is on Witch', call('set_kingdom_cards', 'G-1', [], trait_piles={'Cheap': 'Witch'}))
+        for piles in ({'Smithy': 'Cheap'}, {'Smithy': 'Witch'}, {'Cheap': 'Lurker'}, {'Cheap': 'Reckless'}):
+            self.assertIn('Error', call('set_kingdom_cards', 'G-1', [], trait_piles=piles))
+        self.assertIn('Cheap is on Witch.\nReckless is on Witch.', call('get_game_notes', 'G-1'))
+        # A corrected list has to say again where the Traits are.
+        self.assertIn('which pile Cheap is on', call('set_kingdom_cards', 'G-1', ['Lurker', 'Cheap'], replace=True))
+        self.assertIn('Cheap is on Lurker', call('set_kingdom_cards', 'G-1', ['Lurker', 'Cheap'], replace=True,
+                                                 trait_piles={'Cheap': 'Lurker'}))
+
+    def test_reckless_omens_remove_two_sun_tokens(self):
+        self.add_cards('Reckless', rules_text='Trait')
+        self.rising_sun_kingdom('Kind Emperor', 'Reckless')
+        self.assertIn('has 4 Sun tokens left', self.event('Alice', 'PLAY', 'Poet'))
+        self.assertIn('this count is too low', call('get_prophecy_status', 'G-1'))
+        # Recording the pile later corrects the plays already recorded.
+        call('set_kingdom_cards', 'G-1', [], trait_piles={'Reckless': 'Poet'})
+        status = call('get_prophecy_status', 'G-1')
+        self.assertIn('3 of 5 Sun tokens left', status)
+        self.assertIn('each play of it removes two', status)
+        self.assertIn('has 2 Sun tokens left', self.event('Bob', 'PLAY', 'Kitsune'))
+        self.assertNotIn('active', self.event('Bob', 'PLAY', 'Kitsune', turn=2))
+        self.assertIn('Kind Emperor is now active', self.event('Alice', 'PLAY', 'Poet', turn=2))
+        self.assertNotIn('Sun token', self.event('Bob', 'PLAY', 'Poet', turn=3))
+        self.assertIn('Sun tokens removed: Alice (P001) 3, Bob (P002) 2.', call('get_prophecy_status', 'G-1'))
+
+    def test_reckless_omen_brings_divine_wind_early(self):
+        self.add_cards('Reckless', rules_text='Trait')
+        self.divine_wind_game(6, omens=3)
+        self.assertIn('New 1', self.available('P001'))  # 3 of 5 tokens: the switch is unknown, so every pile counts
+        self.assertIn('Reckless is on Poet', call('set_kingdom_cards', 'G-1', [], trait_piles={'Reckless': 'Poet'}))
+        self.assertNotIn('New 1', self.available('P001'))
+        self.assertIn('New 1', self.available('P002'))
+
     def test_omen_without_a_prophecy(self):
         self.assertIn('Kitsune, Poet needs a Prophecy', self.rising_sun_kingdom())
         self.assertIn('does not have exactly one Prophecy', self.event('Alice', 'PLAY', 'Poet'))
