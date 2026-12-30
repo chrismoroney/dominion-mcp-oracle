@@ -179,7 +179,8 @@ Record `STAY_IN_PLAY` at the end of a turn for each card that is not discarded i
 then shows what was still in play when each turn began. It looks back one turn at most, so a
 gap in the log can hide a card but never shows a stale one. Search, Cage, Cutthroat and Secluded
 Shrine are left out once events show that they left play on another player's turn; for Secluded
-Shrine, that is its owner gaining a Treasure. Effects on a later turn are normal events on that
+Shrine, that is its owner gaining a Treasure. A Throne Room or similar card goes with the card it
+played, if that play was recorded with its cause. Effects on a later turn are normal events on that
 turn, with the Duration as the cause.
 
 Cards on a mat or set aside are recorded as `SET_ASIDE`, with the cause (Island, Native

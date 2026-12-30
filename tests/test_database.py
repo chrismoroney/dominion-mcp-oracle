@@ -463,6 +463,47 @@ class DatabaseTests(unittest.TestCase):
         self.event('Alice', 'GAIN', 'Silver', active_player='Bob')
         self.assertTrue(left().endswith(': 1x Wharf'), left())
 
+    def test_throne_room_leaves_play_with_the_card_it_played(self):
+        self.add_cards('Secluded Shrine', 'Wharf', 'Search', 'Flagship', "King's Cache", 'Cage')
+        def left(*played, stayed, gone=(), turns=1):
+            """What is still in play for Alice after these (card, zone, cause) plays, STAY_IN_PLAY for some, and Bob's turn."""
+            self.run_sql('DELETE FROM gameevents')
+            for card, zone, cause in played:
+                self.event('Alice', 'PLAY', card, from_zone=zone, cause=cause, repeat=True)
+            for turn in range(1, turns + 1):
+                for card, quantity in stayed.items():
+                    self.event('Alice', 'STAY_IN_PLAY', card, quantity=quantity, turn=turn)
+            for card in gone:
+                self.event('Alice', 'TRASH', card, active_player='Bob', from_zone='IN_PLAY', turn=turns)
+            self.event('Alice', 'GAIN', 'Silver', active_player='Bob', turn=turns)
+            self.event('Alice', 'PLAY', 'Copper', turn=turns + 1)
+            line = next((l for l in call('get_turn_log', 'G-1', turns + 1).split('\n') if 'Still in play' in l), ': ')
+            return line.split(': ')[1]
+        throne, court = 'Throne Room', "King's Court"
+        doubled = lambda card, by=throne: [(card, 'HAND', by), (card, 'IN_PLAY', by)]
+        shrine = [(throne, 'HAND', None), *doubled('Secluded Shrine')]
+        wharf = [(throne, 'HAND', None), *doubled('Wharf')]
+        self.assertEqual(left(*shrine, stayed={'Secluded Shrine': 1, throne: 1}), '')
+        self.assertEqual(left(*shrine, stayed={'Secluded Shrine': 1, throne: 1}, turns=3), '')
+        self.assertEqual(left(*shrine, *wharf, stayed={'Secluded Shrine': 1, throne: 2, 'Wharf': 1}), '1x Throne Room, 1x Wharf')
+        # Only the Wharf was doubled.
+        self.assertEqual(left(('Secluded Shrine', 'HAND', None), *wharf, stayed={'Secluded Shrine': 1, throne: 1, 'Wharf': 1}),
+                         '1x Throne Room, 1x Wharf')
+        # Without a recorded cause it is not clear what the Throne Room played; without zones it still is.
+        self.assertEqual(left(('Secluded Shrine', None, None), stayed={'Secluded Shrine': 1, throne: 1}), '1x Throne Room')
+        self.assertEqual(left(*[('Secluded Shrine', None, throne)] * 2, *wharf, stayed={'Secluded Shrine': 1, throne: 2, 'Wharf': 1}),
+                         '1x Throne Room, 1x Wharf')
+        # A King's Court on a Throne Room, and a Throne Room on a Throne Room.
+        for outer, kept in ((court, {court: 1, throne: 1}), (throne, {throne: 2})):
+            self.assertEqual(left((outer, 'HAND', None), (throne, 'HAND', outer), *doubled('Secluded Shrine'), (throne, 'IN_PLAY', outer),
+                                  stayed={'Secluded Shrine': 1, **kept}), '')
+        self.assertEqual(left((throne, 'HAND', None), *doubled('Search'), stayed={'Search': 1, throne: 1}, gone=['Search']), '')
+        self.assertEqual(left(("King's Cache", 'HAND', None), *doubled('Cage', "King's Cache"),
+                              stayed={'Cage': 1, "King's Cache": 1}, gone=['Cage']), '')
+        # One Flagship repeated the Shrine; the other is still waiting.
+        self.assertEqual(left(('Flagship', 'HAND', None), ('Secluded Shrine', 'HAND', None), ('Secluded Shrine', 'IN_PLAY', 'Flagship'),
+                              ('Flagship', 'HAND', None), stayed={'Secluded Shrine': 1, 'Flagship': 2}), '1x Flagship')
+
     def test_kings_cache_triples(self):
         self.add_cards("King's Cache")
         self.event('Alice', 'PLAY', 'Gold', cause="King's Cache", quantity=3)
