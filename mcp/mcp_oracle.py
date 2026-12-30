@@ -357,50 +357,52 @@ def find_lasting_attackers(cur, game_id: str, event_ids: list[int]) -> dict[int,
     revealed right after every play of it or a Lighthouse in play.
     """
     cur.execute(f"""
-        WITH hits AS (
+        WITH events AS MATERIALIZED (  -- read once: there is no index by game
+            SELECT * FROM gameevents WHERE game_id = %(game)s
+        ), unrecorded AS MATERIALIZED ({UNRECORDED_EXTRA_TURNS}), hits AS (
             SELECT h.event_id, h.player_id AS victim, h.cause_card_id AS cause, h.turn_number AS turn,
                    h.extra_turn AS extra, h.active_player_id AS active, a.seat_order AS active_seat,
                    v.seat_order AS victim_seat
-            FROM gameevents h
+            FROM events h
             JOIN gameplayers a ON a.game_id = h.game_id AND a.player_id = h.active_player_id
             JOIN gameplayers v ON v.game_id = h.game_id AND v.player_id = h.player_id
-            WHERE h.game_id = %(game)s AND h.event_id = ANY(%(events)s)
+            WHERE h.event_id = ANY(%(events)s)
         ), attackers AS (
             SELECT DISTINCT h.*, s.player_id, gp.seat_order, s.turn_number AS attack_turn, s.extra_turn AS attack_extra
             FROM hits h
-            JOIN gameevents s ON s.game_id = %(game)s AND s.card_id = h.cause
+            JOIN events s ON s.card_id = h.cause
              AND s.player_id = s.active_player_id AND s.player_id <> h.victim
             JOIN gameplayers gp ON gp.game_id = s.game_id AND gp.player_id = s.player_id
             WHERE CASE WHEN s.player_id = h.active
                   THEN s.action_type = 'PLAY' AND s.turn_number = h.turn AND s.extra_turn = h.extra
                   ELSE s.action_type = 'STAY_IN_PLAY'
                     AND s.turn_number = h.turn - CASE WHEN gp.seat_order > h.active_seat THEN 1 ELSE 0 END
-                    AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = s.game_id
-                                          AND e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
-                    AND (s.turn_number, s.player_id) NOT IN ({UNRECORDED_EXTRA_TURNS})
+                    AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM events e
+                                        WHERE e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
+                    AND (s.turn_number, s.player_id) NOT IN (SELECT turn_number, player_id FROM unrecorded)
                   END
         )
         SELECT a.event_id, a.player_id, p.first_name, a.attack_turn, a.attack_extra
         FROM attackers a JOIN players p ON p.player_id = a.player_id
-        WHERE (SELECT COALESCE(SUM(m.quantity), 0) FROM gameevents m
+        WHERE (SELECT COALESCE(SUM(m.quantity), 0) FROM events m
                JOIN cards c ON c.card_id = m.card_id AND c.name = 'Moat'
-               WHERE m.game_id = %(game)s AND m.player_id = a.victim AND m.action_type = 'REVEAL'
+               WHERE m.player_id = a.victim AND m.action_type = 'REVEAL'
                  AND m.active_player_id = a.player_id AND m.turn_number = a.attack_turn AND m.extra_turn = a.attack_extra
                  AND a.cause IN (m.cause_card_id, (
-                     SELECT l.card_id FROM gameevents l WHERE l.game_id = m.game_id AND l.player_id = a.player_id
+                     SELECT l.card_id FROM events l WHERE l.player_id = a.player_id
                        AND l.active_player_id = a.player_id AND l.action_type = 'PLAY' AND l.event_id < m.event_id
                        AND l.turn_number = m.turn_number AND l.extra_turn = m.extra_turn
                      ORDER BY l.event_id DESC LIMIT 1))
-              ) < (SELECT COALESCE(SUM(l.quantity), 1) FROM gameevents l WHERE l.game_id = %(game)s
-                     AND l.player_id = a.player_id AND l.active_player_id = a.player_id AND l.action_type = 'PLAY'
+              ) < (SELECT COALESCE(SUM(l.quantity), 1) FROM events l
+                   WHERE l.player_id = a.player_id AND l.active_player_id = a.player_id AND l.action_type = 'PLAY'
                      AND l.card_id = a.cause AND l.turn_number = a.attack_turn AND l.extra_turn = a.attack_extra)
           AND NOT EXISTS (
-              SELECT 1 FROM gameevents l JOIN cards c ON c.card_id = l.card_id AND c.name = 'Lighthouse'
-              WHERE l.game_id = %(game)s AND l.player_id = a.victim AND l.active_player_id = a.victim
+              SELECT 1 FROM events l JOIN cards c ON c.card_id = l.card_id AND c.name = 'Lighthouse'
+              WHERE l.player_id = a.victim AND l.active_player_id = a.victim
                 AND l.action_type = 'STAY_IN_PLAY'
                 AND l.turn_number = a.attack_turn - CASE WHEN a.victim_seat > a.seat_order THEN 1 ELSE 0 END
-                AND l.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = l.game_id
-                                      AND e.active_player_id = l.player_id AND e.turn_number = l.turn_number))
+                AND l.extra_turn = (SELECT MAX(e.extra_turn) FROM events e
+                                    WHERE e.active_player_id = l.player_id AND e.turn_number = l.turn_number))
         ORDER BY a.event_id, a.seat_order;
     """, {'game': game_id, 'events': list(event_ids)})
     found = {event_id: [] for event_id in event_ids}
