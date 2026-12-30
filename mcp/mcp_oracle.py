@@ -350,7 +350,7 @@ def find_lasting_attackers(cur, game_id: str, victim_id: str, active_id: str, tu
                            cause_id: str) -> list[tuple[str, str]]:
     """Other players (ID, name) with this card still in play: it stayed at the end of their latest turn, or the
     player whose turn it is (when that is not the victim) has played it this turn."""
-    cur.execute("""
+    cur.execute(f"""
         SELECT DISTINCT s.player_id, p.first_name, gp.seat_order
         FROM gameevents s
         JOIN gameplayers gp ON gp.game_id = s.game_id AND gp.player_id = s.player_id
@@ -364,6 +364,7 @@ def find_lasting_attackers(cur, game_id: str, victim_id: str, active_id: str, tu
                 AND s.turn_number = %(turn)s - CASE WHEN gp.seat_order > active.seat_order THEN 1 ELSE 0 END
                 AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = s.game_id
                                       AND e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
+                AND (s.turn_number, s.player_id) NOT IN ({UNRECORDED_EXTRA_TURNS})
               END
         ORDER BY gp.seat_order;
     """, {'game': game_id, 'victim': victim_id, 'active': active_id, 'turn': turn_number, 'extra': extra_turn,
@@ -777,14 +778,29 @@ class RecordedEvent(BaseModel):
         "so; it is filled in when only one opponent has one in play. Leave out for every other card."))
 
 
+# Turns that gave the player an extra turn for which nothing was recorded. Everything in play was discarded in it,
+# or STAY_IN_PLAY would have been recorded. An extra turn with an empty hand can leave nothing to record.
+UNRECORDED_EXTRA_TURNS = """
+    SELECT DISTINCT given.turn_number, given.player_id
+    FROM gameevents given JOIN cards c ON c.card_id = given.card_id
+    WHERE given.game_id = %(game)s AND given.extra_turn = 0 AND given.player_id = given.active_player_id
+      AND (c.name, given.action_type) IN (('Journey', 'BUY'), ('Outpost', 'PLAY'))
+      AND NOT EXISTS (SELECT 1 FROM gameevents x WHERE x.game_id = given.game_id AND x.extra_turn > 0
+                        AND x.turn_number = given.turn_number AND x.active_player_id = given.player_id)
+      AND NOT EXISTS (SELECT 1 FROM turnstartinghands x WHERE x.game_id = given.game_id AND x.extra_turn > 0
+                        AND x.turn_number = given.turn_number AND x.player_id = given.player_id)
+"""
+
+
 def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
     """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
 
     Never looks back further than the turn before, so gaps in the log do not show stale cards. Leaves out
     cards that left play on another player's turn: a trashed Search or Cage, Cutthroats once they gave Loot, and
-    Secluded Shrines once their owner gained a Treasure, whether or not anything was trashed.
+    Secluded Shrines once their owner gained a Treasure, whether or not anything was trashed. Also leaves out
+    everything from before an extra turn for which nothing was recorded.
     """
-    cur.execute("""
+    cur.execute(f"""
         WITH events AS (
             SELECT e.*, (e.turn_number, gp.seat_order, e.extra_turn) AS position
             FROM gameevents e JOIN gameplayers gp ON gp.game_id = e.game_id AND gp.player_id = e.active_player_id
@@ -804,6 +820,8 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
                                                 WHERE game_id = %(game)s AND player_id = %(player)s), 0)
               AND e.position >= COALESCE((SELECT position FROM events WHERE active_player_id = %(player)s
                                           ORDER BY position DESC LIMIT 1), e.position)
+              AND NOT (e.active_player_id = %(player)s
+                       AND (e.turn_number, e.player_id) IN ({UNRECORDED_EXTRA_TURNS}))
         ), stayed AS (
             SELECT r.name, SUM(r.quantity) - COALESCE((
                 SELECT SUM(gone.quantity) FROM recent gone WHERE gone.name = r.name AND gone.active_player_id <> %(player)s
@@ -842,8 +860,9 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
             """, (game_id, turn_number))
             rows = cur.fetchall()
             empty = find_empty_turns(cur, game_id, turn_number)
+            empty_extra = find_empty_extra_turns(cur, game_id, turn_number)
             cur.execute("SELECT player_id, first_name FROM players WHERE player_id = ANY(%s);",
-                        (list({row[key] for row in rows for key in ('player_id', 'active_player_id')}.union(empty) - {None}),))
+                        (list({row[key] for row in rows for key in ('player_id', 'active_player_id')}.union(empty, empty_extra) - {None}),))
             names = {player_id: f"{first_name} ({player_id})" for player_id, first_name in cur.fetchall()}
             left_in_play = {turn: find_cards_left_in_play(cur, game_id, turn[0], turn_number, turn[1])
                             for turn in {(row['active_player_id'], row['extra_turn']) for row in rows} if turn[0]}
@@ -873,9 +892,10 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
         origin = describe_origin(row['from_zone'], row['to_zone'], row['cause_name'], row['owner_name'])
         log_output += (f"  - {row['action_type']}: {row['quantity']}x {row['card_name'] or 'Nothing'}{origin} "
                        f"[{row['event_id']}]\n")
-    if empty:
-        log_output += (f"\nNothing recorded for the turn of {', '.join(names.get(player, player) for player in empty)}: "
-                       "either they had no cards in hand, or the turn was not logged.\n")
+    for kind, players in (("turn", empty), ("extra turn (from Journey or Outpost)", empty_extra)):
+        if players:
+            log_output += (f"\nNothing recorded for the {kind} of {', '.join(names.get(player, player) for player in players)}: "
+                           "either they had no cards in hand, or the turn was not logged.\n")
     return log_output
 
 # ==========================================
@@ -1023,7 +1043,7 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
         conn.commit()
         if not draws and not any(quantity for cards in (hand, played, bought) for quantity in cards.values()):
             return (f"Successfully checked {describe_turn(turn_number, actual_player_id, None, extra_turn)}: "
-                    f"{describe_empty_hand(actual_player_id)}")
+                    f"{describe_empty_hand(actual_player_id, extra_turn)}")
         warning = (" WARNING: no Treasures were listed, so Treasure plays were inferred from the "
                    "cost of the buys and may be too low. Confirm with the user.") if inferred else ""
         return f"Successfully logged full {describe_turn(turn_number, actual_player_id, None, extra_turn)} for {actual_player_id}.{warning}{sun_tokens}"
@@ -1618,7 +1638,8 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
 
     Finished games are refused; set correction=True only if the user is correcting one.
     For an extra turn keep the same turn_number and set extra_turn=1 (2 for a second one).
-    An empty hand ({}) saves nothing, but the turn still counts.
+    An empty hand ({}) saves nothing, but a normal turn still counts, and an extra turn from Journey or
+    Outpost still shows in the turn log.
     """
     conn = get_db_connection()
     try:
@@ -1635,7 +1656,7 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
                             (game_id, player_id, turn_number, card_id, quantity, extra_turn))
         conn.commit()
         if not any(quantity for _, quantity in cards):
-            return f"Successfully checked starting hand: {describe_empty_hand(player_id)}"
+            return f"Successfully checked starting hand: {describe_empty_hand(player_id, extra_turn)}"
         return f"Successfully logged starting hand for {player_id}."
     except Exception as e:
         conn.rollback()
@@ -1799,7 +1820,22 @@ def find_empty_turns(cur, game_id: str, turn_number: int) -> list[str]:
     """, {'game': game_id, 'turn': turn_number})
     return [row[0] for row in cur.fetchall()]
 
-def describe_empty_hand(player_id: str) -> str:
+def find_empty_extra_turns(cur, game_id: str, turn_number: int) -> list[str]:
+    """Players whose extra turn after this turn has passed without anything recorded, in seating order."""
+    cur.execute(f"""
+        SELECT gp.player_id FROM ({UNRECORDED_EXTRA_TURNS}) t
+        JOIN gameplayers gp ON gp.game_id = %(game)s AND gp.player_id = t.player_id
+        WHERE t.turn_number = %(turn)s AND EXISTS (
+            SELECT 1 FROM gameevents later JOIN gameplayers lp ON lp.game_id = later.game_id AND lp.player_id = later.active_player_id
+            WHERE later.game_id = %(game)s AND (later.turn_number, lp.seat_order) > (t.turn_number, gp.seat_order))
+        ORDER BY gp.seat_order;
+    """, {'game': game_id, 'turn': turn_number})
+    return [row[0] for row in cur.fetchall()]
+
+def describe_empty_hand(player_id: str, extra_turn: int = 0) -> str:
+    if extra_turn:
+        return (f"{player_id} had no cards in hand, so there was nothing to save. Once a later turn is recorded, the turn "
+                "log shows this extra turn from the Journey or Outpost that gave it.")
     return (f"{player_id} had no cards in hand, so there was nothing to save. The turn still counts: turns are worked "
             "out from the seating order once a later turn is recorded.")
 
