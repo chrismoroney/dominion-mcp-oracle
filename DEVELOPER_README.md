@@ -203,10 +203,16 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
 These cards hurt opponents on the opponents' own turns, so `active_player_id` does not say whose
 card it was. `log_game_event` and `log_ordered_events` accept an optional `cause_player`, stored as
 `cause_player_id`. If it is left out and exactly one opponent has the card recorded as
-`STAY_IN_PLAY` on their latest turn, that opponent is saved and the result says so. With none or
-several, it stays blank and the result says why. `set_attack_owner(game_id, event_id, owner)` adds or
-corrects it later. `get_turn_log` shows the owner, and `get_card_effects` counts the event for the
-owner and shows it for the player who was hurt.
+`STAY_IN_PLAY` on their latest turn, that opponent is saved and the result says so. Opponents whose
+attack was blocked by a recorded Moat reveal or a Lighthouse in play are left out. With several
+Blockades, the owner is worked out from the card each one set aside and the cards the player gained.
+
+Two Corsairs or Frigates hit at the same time but cost only one card or one discard, so there is no
+single owner. It then stays blank, `get_turn_log` shows "Alice's or Bob's Corsair", and
+`get_card_effects` lists it for both as "from this or another player's copy". This is worked out
+when reading, so nothing extra is stored. With no possible owner recorded, it stays blank and the
+result says so. `set_attack_owner(game_id, event_id, owner)` adds or corrects an owner later.
+`get_card_effects` also shows the event for the player who was hurt.
 
 ## Plunder
 

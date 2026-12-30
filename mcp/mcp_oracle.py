@@ -325,7 +325,10 @@ def insert_player_events(cur, game_id: str, turn_number: int,
             WHERE game_id = %s AND turn_number = %s ORDER BY event_id DESC LIMIT %s;
         """, (game_id, turn_number, len(events)))
         latest = [tuple(row) for row in cur.fetchall()][::-1]
-        if latest == [(*event, active_player_id, extra_turn) for event in events]:
+        # Compared without the owner when none was given, since the stored one may have been filled in.
+        if len(latest) == len(events) and all(
+                stored[:7] == event[:7] and event[7] in (None, stored[7]) and stored[8:] == (active_player_id, extra_turn)
+                for stored, event in zip(latest, events)):
             raise ValueError("The latest events recorded for this turn are identical, so this looks like a "
                              "resend. If it really happened again, call again with repeat=True.")
     for player_id, action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id in events:
@@ -346,44 +349,187 @@ def is_lasting_hit(cause: str | None, action: str, card: str, to_zone: str | Non
     return ((own_turn or cause == "Frigate") and LASTING_ATTACKS.get(cause) == action
             and (cause != "Blockade" or (card == "Curse" and to_zone != "SET_ASIDE")))
 
-def find_lasting_attackers(cur, game_id: str, victim_id: str, active_id: str, turn_number: int, extra_turn: int,
-                           cause_id: str) -> list[tuple[str, str]]:
-    """Other players (ID, name) with this card still in play: it stayed at the end of their latest turn, or the
-    player whose turn it is (when that is not the victim) has played it this turn."""
+def find_lasting_attackers(cur, game_id: str, event_ids: list[int]) -> dict[int, list[dict]]:
+    """For each of these hits, the other players with that card still in play, in seating order.
+
+    It stayed at the end of their latest turn, or the player whose turn it is (when that is not the hurt player)
+    has played it this turn. Leaves out players whose attack did not affect the hurt player, because of a Moat
+    revealed right after every play of it or a Lighthouse in play.
+    """
     cur.execute(f"""
-        SELECT DISTINCT s.player_id, p.first_name, gp.seat_order
-        FROM gameevents s
-        JOIN gameplayers gp ON gp.game_id = s.game_id AND gp.player_id = s.player_id
-        JOIN gameplayers active ON active.game_id = s.game_id AND active.player_id = %(active)s
-        JOIN players p ON p.player_id = s.player_id
-        WHERE s.game_id = %(game)s AND s.card_id = %(cause)s
-          AND s.player_id = s.active_player_id AND s.player_id <> %(victim)s
-          AND CASE WHEN s.player_id = %(active)s
-              THEN s.action_type = 'PLAY' AND s.turn_number = %(turn)s AND s.extra_turn = %(extra)s
-              ELSE s.action_type = 'STAY_IN_PLAY'
-                AND s.turn_number = %(turn)s - CASE WHEN gp.seat_order > active.seat_order THEN 1 ELSE 0 END
-                AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = s.game_id
-                                      AND e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
-                AND (s.turn_number, s.player_id) NOT IN ({UNRECORDED_EXTRA_TURNS})
-              END
-        ORDER BY gp.seat_order;
-    """, {'game': game_id, 'victim': victim_id, 'active': active_id, 'turn': turn_number, 'extra': extra_turn,
-          'cause': cause_id})
-    return [(row[0], row[1]) for row in cur.fetchall()]
+        WITH hits AS (
+            SELECT h.event_id, h.player_id AS victim, h.cause_card_id AS cause, h.turn_number AS turn,
+                   h.extra_turn AS extra, h.active_player_id AS active, a.seat_order AS active_seat,
+                   v.seat_order AS victim_seat
+            FROM gameevents h
+            JOIN gameplayers a ON a.game_id = h.game_id AND a.player_id = h.active_player_id
+            JOIN gameplayers v ON v.game_id = h.game_id AND v.player_id = h.player_id
+            WHERE h.game_id = %(game)s AND h.event_id = ANY(%(events)s)
+        ), attackers AS (
+            SELECT DISTINCT h.*, s.player_id, gp.seat_order, s.turn_number AS attack_turn, s.extra_turn AS attack_extra
+            FROM hits h
+            JOIN gameevents s ON s.game_id = %(game)s AND s.card_id = h.cause
+             AND s.player_id = s.active_player_id AND s.player_id <> h.victim
+            JOIN gameplayers gp ON gp.game_id = s.game_id AND gp.player_id = s.player_id
+            WHERE CASE WHEN s.player_id = h.active
+                  THEN s.action_type = 'PLAY' AND s.turn_number = h.turn AND s.extra_turn = h.extra
+                  ELSE s.action_type = 'STAY_IN_PLAY'
+                    AND s.turn_number = h.turn - CASE WHEN gp.seat_order > h.active_seat THEN 1 ELSE 0 END
+                    AND s.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = s.game_id
+                                          AND e.active_player_id = s.player_id AND e.turn_number = s.turn_number)
+                    AND (s.turn_number, s.player_id) NOT IN ({UNRECORDED_EXTRA_TURNS})
+                  END
+        )
+        SELECT a.event_id, a.player_id, p.first_name, a.attack_turn, a.attack_extra
+        FROM attackers a JOIN players p ON p.player_id = a.player_id
+        WHERE (SELECT COALESCE(SUM(m.quantity), 0) FROM gameevents m
+               JOIN cards c ON c.card_id = m.card_id AND c.name = 'Moat'
+               WHERE m.game_id = %(game)s AND m.player_id = a.victim AND m.action_type = 'REVEAL'
+                 AND m.active_player_id = a.player_id AND m.turn_number = a.attack_turn AND m.extra_turn = a.attack_extra
+                 AND a.cause IN (m.cause_card_id, (
+                     SELECT l.card_id FROM gameevents l WHERE l.game_id = m.game_id AND l.player_id = a.player_id
+                       AND l.active_player_id = a.player_id AND l.action_type = 'PLAY' AND l.event_id < m.event_id
+                       AND l.turn_number = m.turn_number AND l.extra_turn = m.extra_turn
+                     ORDER BY l.event_id DESC LIMIT 1))
+              ) < (SELECT COALESCE(SUM(l.quantity), 1) FROM gameevents l WHERE l.game_id = %(game)s
+                     AND l.player_id = a.player_id AND l.active_player_id = a.player_id AND l.action_type = 'PLAY'
+                     AND l.card_id = a.cause AND l.turn_number = a.attack_turn AND l.extra_turn = a.attack_extra)
+          AND NOT EXISTS (
+              SELECT 1 FROM gameevents l JOIN cards c ON c.card_id = l.card_id AND c.name = 'Lighthouse'
+              WHERE l.game_id = %(game)s AND l.player_id = a.victim AND l.active_player_id = a.victim
+                AND l.action_type = 'STAY_IN_PLAY'
+                AND l.turn_number = a.attack_turn - CASE WHEN a.victim_seat > a.seat_order THEN 1 ELSE 0 END
+                AND l.extra_turn = (SELECT MAX(e.extra_turn) FROM gameevents e WHERE e.game_id = l.game_id
+                                      AND e.active_player_id = l.player_id AND e.turn_number = l.turn_number))
+        ORDER BY a.event_id, a.seat_order;
+    """, {'game': game_id, 'events': list(event_ids)})
+    found = {event_id: [] for event_id in event_ids}
+    for event_id, player_id, name, turn, extra in cur.fetchall():
+        found[event_id].append({'id': player_id, 'name': name, 'turn': turn, 'extra': extra})
+    return found
 
-def settle_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_number: int,
-                         extra_turn: int, events: list[tuple]) -> tuple[list[tuple], str]:
-    """Checks the reported owners of Corsair, Blockade and Frigate, and fills one in when only one opponent has it in play.
+def match_blockades(aside: dict[str, dict[str, int]], turn: list[tuple], event_id: int) -> tuple[list[str], dict[int, str]]:
+    """Works out whose Blockade gave a Curse, from the cards that the Blockades set aside.
 
-    Each event is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id).
-    Returns them with a message about what was filled in or is still unknown.
+    aside has each possible owner's cards set aside, empty if not recorded. turn has the hurt player's events in
+    order: (event_id, kind, card, quantity, owner), with kind CURSE for a Curse from a Blockade, GAIN or OTHER.
+    Returns who it can have been, and owners by event_id for every Curse this turn that is now certain.
+    """
+    owners = list(aside)
+    unknown = [owner for owner in owners if not aside[owner]]
+    before, previous = [], None  # gains before this Curse, and the event right before it
+    for number, kind, card, quantity, _ in turn:
+        if number >= event_id:
+            break
+        if kind != "CURSE":
+            previous = (kind, card)
+        if kind == "GAIN":
+            before.append(card)
+    matching = lambda card: [owner for owner in owners if aside[owner].get(card)]
+    possible = [owner for owner in owners if any(owner in matching(card) for card in before)]
+    if not possible:
+        # The gain was not recorded, or a Blockade's card was not.
+        possible = (unknown if before else None) or owners
+        return possible, {event_id: possible[0]} if len(possible) == 1 else {}
+    if len(possible) == 1:
+        return possible, {event_id: possible[0]}
+
+    # Each Blockade gives one Curse for each copy gained, so when all of them were recorded, each owner gave
+    # their share. First compare the Curses right after each gain, then those of the whole turn.
+    def allot(gains, curses):
+        share = {owner: sum(quantity * aside[owner].get(card, 0) for card, quantity in gains) for owner in owners}
+        if unknown or sum(quantity for _, quantity, _ in curses) != sum(share.values()):
+            return {}
+        for _, quantity, owner in curses:
+            if owner:
+                share[owner] = share.get(owner, 0) - quantity
+        allotted = {}
+        for number, quantity, owner in curses:
+            if not owner:
+                fits = [o for o in owners if share[o] >= quantity]
+                if not fits:
+                    return {}
+                allotted[number] = fits[0]
+                share[fits[0]] -= quantity
+        return {} if any(share.values()) else allotted
+
+    certain, gains, curses, group, last = {}, [], [], None, None
+    groups = []  # (gain, the Curses after it, up to the next gain), if a Curse came right after the gain
+    for number, kind, card, quantity, owner in turn:
+        if kind == "GAIN":
+            gains.append((card, quantity))
+            group = None
+        elif kind == "CURSE":
+            curses.append((number, quantity, owner))
+            if last == "GAIN":
+                group = []
+                groups.append((gains[-1], group))
+            if group is not None:
+                group.append(curses[-1])
+        last = kind
+    for gain, following in groups:
+        certain.update(allot([gain], following))
+    settled = [(number, quantity, owner or certain.get(number)) for number, quantity, owner in curses]
+    certain.update(allot(gains, settled))
+    if event_id in certain:
+        return [certain[event_id]], certain
+    if previous and previous[0] == "GAIN" and len(matching(previous[1])) == 1:
+        return matching(previous[1]), {**certain, event_id: matching(previous[1])[0]}
+    return possible, certain
+
+def find_attack_owners(cur, game_id: str, event_ids: list[int]) -> tuple[dict[int, list[tuple[str, str]]], dict[int, str], set[int]]:
+    """Who can have caused each of these Corsair, Blockade and Frigate hits: (ID, name) by event_id.
+
+    Also returns the owners that are certain, which can include other Curses of the same turn, and the hits that
+    were narrowed down by the cards the Blockades set aside.
+    """
+    found = find_lasting_attackers(cur, game_id, event_ids)
+    certain = {event_id: attackers[0]['id'] for event_id, attackers in found.items() if len(attackers) == 1}
+    several = [event_id for event_id, attackers in found.items() if len(attackers) > 1]
+    narrowed = set()
+    if several:
+        cur.execute("""
+            SELECT h.event_id, h.player_id, h.turn_number, h.extra_turn, h.cause_card_id FROM gameevents h
+            JOIN cards c ON c.card_id = h.cause_card_id WHERE h.event_id = ANY(%s) AND c.name = 'Blockade' ORDER BY 1;
+        """, (several,))
+        for event_id, victim, turn, extra, blockade in cur.fetchall():
+            aside = {}
+            for attacker in found[event_id]:
+                cur.execute("""
+                    SELECT card_id, SUM(quantity) FROM gameevents
+                    WHERE game_id = %s AND player_id = %s AND active_player_id = player_id AND turn_number = %s
+                      AND extra_turn = %s AND cause_card_id = %s
+                      AND (action_type = 'SET_ASIDE' OR action_type = 'GAIN' AND to_zone = 'SET_ASIDE') GROUP BY 1;
+                """, (game_id, attacker['id'], attacker['turn'], attacker['extra'], blockade))
+                aside[attacker['id']] = {card: int(quantity) for card, quantity in cur.fetchall()}
+            cur.execute("""
+                SELECT e.event_id, CASE WHEN e.action_type = 'GAIN' AND e.cause_card_id = %s AND c.name = 'Curse' THEN 'CURSE'
+                                        WHEN e.action_type IN ('GAIN', 'BUY') THEN 'GAIN' ELSE 'OTHER' END,
+                       e.card_id, e.quantity, e.cause_player_id
+                FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+                WHERE e.game_id = %s AND e.player_id = %s AND e.active_player_id = %s AND e.turn_number = %s AND e.extra_turn = %s
+                ORDER BY e.event_id;
+            """, (blockade, game_id, victim, victim, turn, extra))
+            possible, settled = match_blockades(aside, [tuple(row) for row in cur.fetchall()], event_id)
+            if len(possible) < len(found[event_id]):
+                narrowed.add(event_id)
+                found[event_id] = [attacker for attacker in found[event_id] if attacker['id'] in possible]
+            certain.update(settled)
+    return {event_id: [(a['id'], a['name']) for a in attackers] for event_id, attackers in found.items()}, certain, narrowed
+
+def check_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_number: int,
+                        events: list[tuple]) -> tuple[list[tuple], int]:
+    """Checks the reported owners of Corsair, Blockade and Frigate. Returns the events and how many are such hits.
+
+    Each event is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id). Several Curses
+    in one event are split when they can come from different players' Blockades.
     """
     if not any(event[4] or event[6] for event in events):
-        return events, ""
+        return events, 0
     cur.execute("SELECT card_id, name FROM cards WHERE card_id = ANY(%s);",
                 (list({card_id for event in events for card_id in (event[1], event[4]) if card_id}),))
     names = dict(cur.fetchall())
-    settled, notes = [], []
+    checked, hits = [], 0
     for action, card_id, quantity, from_zone, cause_id, to_zone, owner_id in events:
         cause = names.get(cause_id)
         hit = is_lasting_hit(cause, action, names.get(card_id), to_zone, player_id == active_id)
@@ -393,21 +539,59 @@ def settle_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn
                              "it out.")
         if owner_id == player_id:
             raise ValueError(f"{player_id} cannot be hurt by their own {cause}. Check whose it was, or leave out cause_player.")
-        if hit and not owner_id:
-            found = find_lasting_attackers(cur, game_id, player_id, active_id, turn_number, extra_turn, cause_id)
-            if len(found) == 1:
-                owner_id = found[0][0]
-                note = (f" Saved as {found[0][1]} ({owner_id})'s {cause}, since no other opponent has one recorded as "
-                        "still in play.")
-            else:
-                who = " and ".join(f"{name} ({player})" for player, name in found)
-                note = (f" NOTE: whose {cause} it was is not saved, because "
-                        + (f"{who} each have one in play." if found else "no opponent has one recorded as still in play.")
-                        + " If the user knows, add it with set_attack_owner.")
-            if note not in notes:
-                notes.append(note)
-        settled.append((action, card_id, quantity, from_zone, cause_id, to_zone, owner_id))
-    return settled, "".join(notes)
+        copies = 1
+        if hit and not owner_id and cause == "Blockade" and quantity > 1:
+            cur.execute("""
+                SELECT COUNT(DISTINCT player_id) FROM gameevents WHERE game_id = %s AND card_id = %s
+                  AND action_type = 'STAY_IN_PLAY' AND player_id <> %s AND turn_number BETWEEN %s AND %s;
+            """, (game_id, cause_id, player_id, turn_number - 1, turn_number))
+            if cur.fetchone()[0] > 1:
+                copies, quantity = quantity, 1
+        checked += [(action, card_id, quantity, from_zone, cause_id, to_zone, owner_id)] * copies
+        hits += copies if hit else 0
+    return checked, hits
+
+def fill_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_number: int, extra_turn: int,
+                       hits: int) -> str:
+    """Saves whose Corsair, Blockade or Frigate the latest hits were, where that is certain, and describes them."""
+    if not hits:
+        return ""
+    cur.execute("""
+        SELECT e.event_id, e.action_type, c.name, e.to_zone, e.cause_player_id, cause.name
+        FROM gameevents e JOIN cards c ON c.card_id = e.card_id JOIN cards cause ON cause.card_id = e.cause_card_id
+        WHERE e.game_id = %s AND e.player_id = %s AND e.active_player_id = %s AND e.turn_number = %s AND e.extra_turn = %s
+          AND cause.name = ANY(%s) ORDER BY e.event_id;
+    """, (game_id, player_id, active_id, turn_number, extra_turn, list(LASTING_ATTACKS)))
+    latest = [(event_id, cause, owner) for event_id, action, card, to_zone, owner, cause in cur.fetchall()
+              if is_lasting_hit(cause, action, card, to_zone, player_id == active_id)][-hits:]
+    blank = {event_id: cause for event_id, cause, owner in latest if not owner}
+    if not blank:
+        return ""
+    possible, certain, narrowed = find_attack_owners(cur, game_id, list(blank))
+    for event_id, owner_id in certain.items():
+        cur.execute("UPDATE gameevents SET cause_player_id = %s WHERE event_id = %s AND cause_player_id IS NULL;",
+                    (owner_id, event_id))
+    cur.execute("SELECT player_id, first_name FROM players WHERE player_id = ANY(%s);", (list(set(certain.values())),))
+    names = dict(cur.fetchall())
+    notes = []
+    for event_id, cause in blank.items():
+        who = " and ".join(f"{name} ({player})" for player, name in possible[event_id])
+        if event_id in certain:
+            owner_id = certain[event_id]
+            note = (f" Saved as {names[owner_id]} ({owner_id})'s {cause}, "
+                    + ("going by the cards the Blockades set aside." if event_id in narrowed
+                       else "since no other opponent has one recorded as still in play that affects them."))
+        elif who:
+            note = (f" NOTE: {who} each have one in play, so no single owner is saved for the {cause} and it is shown as "
+                    "either's. If the user says whose it was, add it with set_attack_owner.")
+        else:
+            note = (f" NOTE: whose {cause} it was is not saved, because no opponent has one recorded as still in play. "
+                    "If the user knows, add it with set_attack_owner.")
+        if note not in notes:
+            notes.append(note)
+    if set(certain) - set(blank):
+        notes.append(" This also settled whose Blockade gave the earlier Curse this turn.")
+    return "".join(notes)
 
 def describe_turn(turn_number: int, player_id: str, active_player_id: str | None, extra_turn: int) -> str:
     """e.g. "Turn 3" or "Turn 3 (extra turn 1, P002's turn)"."""
@@ -654,6 +838,37 @@ def get_player_strategy(player_identifier: str) -> str:
                           "By game:", *details])
     return run_analysis(player_identifier, analyze)
 
+def find_shared_hits(cur, player_id: str, cause_id: str | None) -> list[dict]:
+    """Corsair, Blockade and Frigate hits on others without a saved owner, when this player is one of several
+    who can have caused them. Totals in the form get_card_effects uses."""
+    cur.execute("""
+        SELECT e.game_id, e.event_id, e.player_id, e.active_player_id, e.action_type, e.quantity, e.to_zone,
+               c.name AS card, cause.name AS cause, cause.rules_text AS kind
+        FROM gameevents e JOIN cards c ON c.card_id = e.card_id JOIN cards cause ON cause.card_id = e.cause_card_id
+        WHERE cause.name = ANY(%s) AND cause.card_id = COALESCE(%s, cause.card_id) AND e.cause_player_id IS NULL
+          AND e.player_id <> %s
+          AND EXISTS (SELECT 1 FROM gameevents s WHERE s.game_id = e.game_id AND s.card_id = cause.card_id
+                        AND s.player_id = %s AND s.action_type IN ('PLAY', 'STAY_IN_PLAY'))
+        ORDER BY cause.name, e.action_type, c.name, e.event_id;
+    """, (list(LASTING_ATTACKS), cause_id, player_id, player_id))
+    games = {}
+    for row in cur.fetchall():
+        if is_lasting_hit(row['cause'], row['action_type'], row['card'], row['to_zone'], row['player_id'] == row['active_player_id']):
+            games.setdefault(row['game_id'], []).append(row)
+    totals = {}
+    for game_id, hits in games.items():
+        possible = find_attack_owners(cur, game_id, [hit['event_id'] for hit in hits])[0]
+        for hit in hits:
+            owners = [owner for owner, _ in possible[hit['event_id']]]
+            if len(owners) > 1 and player_id in owners:
+                total = totals.setdefault((hit['cause'], hit['kind'], hit['action_type'], hit['card']), [0, set()])
+                total[0] += hit['quantity']
+                total[1].add(game_id)
+    return [{'cause': cause, 'cause_kind': kind, 'side': "opponents, from this or another player's copy", 'action_type': action,
+             'name': card, 'total': total, 'games': len(played)}
+            for (cause, kind, action, card), (total, played) in totals.items()]
+
+
 @mcp.tool()
 def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     """Counts what a player's cards caused, e.g. Curses given out by their Witch.
@@ -668,6 +883,8 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     for the player who was hurt, as "from an opponent's copy"; do not guess whose it was. Set
     cause to one card's name to see only that card. The cause is optional when recording,
     so these are minimum counts: say so, and never treat a missing cause as "it never happened".
+    When several players had the same Corsair, Blockade or Frigate in play, the hit is listed for each
+    of them as "from this or another player's copy", so do not add those lines up across players.
     For Masquerade, each passed card is counted twice: as PASS for the giver and RECEIVE for the
     player who got it. Opponents also pass to each other, so an opponent's RECEIVE is not always
     a card this player gave away; get_turn_log shows who passed what.
@@ -695,6 +912,9 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
             ORDER BY cause.name, side DESC, total DESC, e.action_type, c.name;
         """, (player_id, player_id, list(OWN_EFFECT_CARDS), player_id, player_id, cause_id))
         rows = cur.fetchall()
+        for shared in find_shared_hits(cur, player_id, cause_id):
+            place = max((i + 1 for i, row in enumerate(rows) if row['cause'] == shared['cause']), default=len(rows))
+            rows.insert(place, shared)
         if not rows:
             return f"No events with a recorded cause found for {player_id}{f' and {cause}' if cause else ''}."
         lines = [f"Recorded effects of {player_id}'s cards. Causes are optional, so these are "
@@ -775,7 +995,7 @@ class RecordedEvent(BaseModel):
         "The card, Event, Trait or Prophecy that caused this, e.g. Witch for a Curse gained. Only if known."))
     cause_player: str | None = Field(default=None, description=(
         "Whose Corsair, Blockade or Frigate it was, when an opponent's hurt this player later. Only if the user said "
-        "so; it is filled in when only one opponent has one in play. Leave out for every other card."))
+        "so; it is filled in when the log shows whose it was. Leave out for every other card."))
 
 
 # Turns that gave the player an extra turn for which nothing was recorded. Everything in play was discarded in it,
@@ -913,6 +1133,12 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
                 WHERE e.game_id = %s AND e.turn_number = %s ORDER BY e.event_id;
             """, (game_id, turn_number))
             rows = cur.fetchall()
+            blank = [row['event_id'] for row in rows if row['cause_name'] in LASTING_ATTACKS and not row['owner_name']
+                     and is_lasting_hit(row['cause_name'], row['action_type'], row['card_name'], row['to_zone'],
+                                        row['player_id'] == row['active_player_id'])]
+            possible = find_attack_owners(cur, game_id, blank)[0] if blank else {}
+            shared = {event_id: "'s or ".join(name for _, name in owners) for event_id, owners in possible.items()
+                      if len(owners) > 1}
             empty = find_empty_turns(cur, game_id, turn_number)
             empty_extra = find_empty_extra_turns(cur, game_id, turn_number)
             cur.execute("SELECT player_id, first_name FROM players WHERE player_id = ANY(%s);",
@@ -943,7 +1169,8 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
             current = context
             player, active = (names.get(player_id, player_id) for player_id in context[:2])
             log_output += f"\nPlayer {player}, {describe_turn(turn_number, player, active, row['extra_turn'])}:\n"
-        origin = describe_origin(row['from_zone'], row['to_zone'], row['cause_name'], row['owner_name'])
+        origin = describe_origin(row['from_zone'], row['to_zone'], row['cause_name'],
+                                 row['owner_name'] or shared.get(row['event_id']))
         log_output += (f"  - {row['action_type']}: {row['quantity']}x {row['card_name'] or 'Nothing'}{origin} "
                        f"[{row['event_id']}]\n")
     for kind, players in (("turn", empty), ("extra turn (from Journey or Outpost)", empty_extra)):
@@ -1157,9 +1384,10 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
         check_platinum_colony(cur, game_id, [card_id])
         cause_id = resolve_card_id(cur, cause) if cause else None
         owner_id = check_turn(cur, game_id, cause_player, turn_number, correction) if cause_player else None
-        events, owners = settle_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn,
-                                              [(action, card_id, quantity, zone, cause_id, destination, owner_id)])
+        events, hits = check_attack_owners(cur, game_id, player_id, active_id, turn_number,
+                                           [(action, card_id, quantity, zone, cause_id, destination, owner_id)])
         insert_events(cur, game_id, player_id, turn_number, events, repeat, active_id, extra_turn)
+        owners = fill_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn, hits)
         sun_tokens = describe_sun_tokens(cur, game_id, {card_id: quantity}) if action == "PLAY" else ""
         conn.commit()
         return (f"Successfully logged {action} for {player_id}, "
@@ -1246,8 +1474,9 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
                          check_turn(cur, game_id, event.cause_player, turn_number, correction) if event.cause_player else None)
                         for action, zone, destination, event in zip(actions, zones, destinations, events)]
             check_platinum_colony(cur, game_id, [card_id for _, card_id, *_ in prepared])
-            prepared, owners = settle_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn, prepared)
+            prepared, hits = check_attack_owners(cur, game_id, player_id, active_id, turn_number, prepared)
             insert_events(cur, game_id, player_id, turn_number, prepared, repeat, active_id, extra_turn)
+            owners = fill_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn, hits)
             plays = {}
             for action, card_id, quantity, *_ in prepared:
                 if action == "PLAY":
