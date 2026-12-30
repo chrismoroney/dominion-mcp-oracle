@@ -792,13 +792,54 @@ UNRECORDED_EXTRA_TURNS = """
 """
 
 
+def drop_finished_repeaters(stayed: dict[str, int], left: dict[str, int], plays: list[tuple]) -> dict[str, int]:
+    """Removes from left the Throne Rooms and similar cards that were only in play because of a card that has gone.
+
+    stayed and left count the cards in play at the end of the owner's turn and now. plays are the owner's
+    (name, quantity, from_zone, cause) plays of those cards, newest first. A card whose cause was not
+    recorded cannot be linked, so its Throne Room stays listed.
+    """
+    links = {}  # card -> the repeating card that played it -> how many of the copies in play
+    for card, copies in stayed.items():
+        found, links[card] = 0, {}
+        for name, quantity, from_zone, cause in plays:
+            if name != card:
+                continue
+            if found >= copies:
+                break
+            if cause in ("Flagship", "Daimyo"):  # these only cause the second play of a copy
+                links[card][cause] = links[card].get(cause, 0) + quantity
+                continue
+            # Without a zone, the first play and the repeats look the same, so share them out.
+            quantity = 0 if from_zone == "IN_PLAY" else quantity if from_zone or cause not in REPEAT_CARDS else \
+                quantity / REPEAT_CARDS[cause]
+            quantity = min(quantity, copies - found)
+            found += quantity
+            if cause in stayed and cause in REPEAT_CARDS:
+                links[card][cause] = links[card].get(cause, 0) + quantity
+    left = dict(left)
+    gone = [card for card in stayed if not left.get(card) and card not in REPEAT_CARDS]
+    linked = any(links[card] for card in gone)
+    for card in gone:  # grows as repeating cards go, for a Throne Room on a Throne Room
+        for repeater, count in links[card].items():
+            if left.get(repeater):
+                left[repeater] = max(0, left[repeater] - round(count))
+                if not left[repeater]:
+                    gone.append(repeater)
+    if linked and not any(links[card] for card in stayed if left.get(card) and card not in REPEAT_CARDS):
+        # Nothing they played is left. A Flagship can still be waiting for its card.
+        left = {card: count for card, count in left.items() if card not in REPEAT_CARDS or card == "Flagship"}
+    return {card: count for card, count in left.items() if count}
+
+
 def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
     """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
 
     Never looks back further than the turn before, so gaps in the log do not show stale cards. Leaves out
     cards that left play on another player's turn: a trashed Search or Cage, Cutthroats once they gave Loot, and
     Secluded Shrines once their owner gained a Treasure, whether or not anything was trashed. Also leaves out
-    everything from before an extra turn for which nothing was recorded.
+    a Throne Room or similar card once what it played has left play, and everything from before an extra turn for which nothing
+    was recorded.
     """
     cur.execute(f"""
         WITH events AS (
@@ -823,19 +864,32 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
               AND NOT (e.active_player_id = %(player)s
                        AND (e.turn_number, e.player_id) IN ({UNRECORDED_EXTRA_TURNS}))
         ), stayed AS (
-            SELECT r.name, SUM(r.quantity) - COALESCE((
+            SELECT r.name, SUM(r.quantity) AS stayed, SUM(r.quantity) - COALESCE((
                 SELECT SUM(gone.quantity) FROM recent gone WHERE gone.name = r.name AND gone.active_player_id <> %(player)s
                   AND gone.from_zone = 'IN_PLAY' AND gone.action_type <> 'PLAY'), 0) AS quantity
             FROM recent r WHERE r.action_type = 'STAY_IN_PLAY' GROUP BY r.name
         )
-        SELECT name, quantity FROM stayed
-        WHERE quantity > 0 AND NOT (name = 'Cutthroat' AND EXISTS (
-            SELECT 1 FROM recent WHERE action_type = 'GAIN' AND cause = 'Cutthroat' AND active_player_id <> %(player)s))
-          AND NOT (name = 'Secluded Shrine' AND EXISTS (
-            SELECT 1 FROM recent WHERE action_type = 'GAIN' AND is_a_treasure AND active_player_id <> %(player)s))
-        ORDER BY name;
+        SELECT name, stayed, CASE
+            WHEN name = 'Cutthroat' AND EXISTS (
+                SELECT 1 FROM recent WHERE action_type = 'GAIN' AND cause = 'Cutthroat' AND active_player_id <> %(player)s) THEN 0
+            WHEN name = 'Secluded Shrine' AND EXISTS (
+                SELECT 1 FROM recent WHERE action_type = 'GAIN' AND is_a_treasure AND active_player_id <> %(player)s) THEN 0
+            ELSE GREATEST(quantity, 0) END
+        FROM stayed ORDER BY name;
     """, {'game': game_id, 'turn': turn_number, 'player': player_id, 'extra': extra_turn})
-    return ", ".join(f"{quantity}x {name}" for name, quantity in cur.fetchall())
+    rows = cur.fetchall()
+    stayed = {name: int(count) for name, count, _ in rows}
+    left = {name: int(count) for name, _, count in rows if count}
+    if len(left) < len(stayed) and any(name in REPEAT_CARDS for name in left):
+        cur.execute("""
+            SELECT c.name, e.quantity, e.from_zone, cause.name
+            FROM gameevents e JOIN cards c ON c.card_id = e.card_id LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
+            WHERE e.game_id = %s AND e.player_id = %s AND e.active_player_id = %s AND e.action_type = 'PLAY'
+              AND (e.turn_number, e.extra_turn) < (%s, %s) AND c.name = ANY(%s)
+            ORDER BY e.turn_number DESC, e.extra_turn DESC, e.event_id DESC;
+        """, (game_id, player_id, player_id, turn_number, extra_turn, list(stayed)))
+        left = drop_finished_repeaters(stayed, left, cur.fetchall())
+    return ", ".join(f"{count}x {name}" for name, count in left.items())
 
 
 @mcp.tool()
