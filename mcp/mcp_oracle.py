@@ -781,7 +781,8 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
     """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
 
     Never looks back further than the turn before, so gaps in the log do not show stale cards. Leaves out
-    cards that left play on another player's turn: a trashed Search or Cage, and Cutthroats once they gave Loot.
+    cards that left play on another player's turn: a trashed Search or Cage, Cutthroats once they gave Loot, and
+    Secluded Shrines once their owner gained a Treasure, whether or not anything was trashed.
     """
     cur.execute("""
         WITH events AS (
@@ -791,7 +792,12 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
               AND (e.turn_number, gp.seat_order, e.extra_turn) <
                   (%(turn)s, (SELECT seat_order FROM gameplayers WHERE game_id = %(game)s AND player_id = %(player)s), %(extra)s)
         ), recent AS (
-            SELECT e.*, c.name, cause.name AS cause FROM events e JOIN cards c ON c.card_id = e.card_id
+            SELECT e.*, c.name, cause.name AS cause,
+                   -- Charlatan makes Curses Treasures for the whole game.
+                   c.is_treasure OR (c.name = 'Curse' AND EXISTS (
+                       SELECT 1 FROM gamekingdomcards k JOIN cards kc ON kc.card_id = k.card_id
+                       WHERE k.game_id = %(game)s AND kc.name = 'Charlatan')) AS is_a_treasure
+            FROM events e JOIN cards c ON c.card_id = e.card_id
             LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
             WHERE e.player_id = %(player)s
               AND e.position >= (%(turn)s - 1, (SELECT seat_order FROM gameplayers
@@ -807,6 +813,8 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
         SELECT name, quantity FROM stayed
         WHERE quantity > 0 AND NOT (name = 'Cutthroat' AND EXISTS (
             SELECT 1 FROM recent WHERE action_type = 'GAIN' AND cause = 'Cutthroat' AND active_player_id <> %(player)s))
+          AND NOT (name = 'Secluded Shrine' AND EXISTS (
+            SELECT 1 FROM recent WHERE action_type = 'GAIN' AND is_a_treasure AND active_player_id <> %(player)s))
         ORDER BY name;
     """, {'game': game_id, 'turn': turn_number, 'player': player_id, 'extra': extra_turn})
     return ", ".join(f"{quantity}x {name}" for name, quantity in cur.fetchall())
