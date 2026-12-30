@@ -416,6 +416,24 @@ class DatabaseTests(unittest.TestCase):
         self.event('Alice', 'GAIN', 'Sword', active_player='Bob', cause='Cutthroat')
         self.assertTrue(left().endswith(': 1x Search, 1x Wharf'), left())
 
+    def test_secluded_shrine_leaves_play_when_its_owner_gains_a_treasure(self):
+        self.add_cards('Secluded Shrine', 'Wharf', 'Charlatan')
+        self.event('Alice', 'BUY', 'Gold')  # on her own turn, before the Shrines were played
+        self.event('Alice', 'STAY_IN_PLAY', 'Secluded Shrine', quantity=2)
+        self.event('Alice', 'STAY_IN_PLAY', 'Wharf')
+        self.event('Alice', 'PLAY', 'Copper', turn=2)
+        left = lambda: next(line for line in call('get_turn_log', 'G-1', 2).split('\n') if 'Still in play' in line)
+        self.event('Bob', 'GAIN', 'Silver')
+        self.event('Alice', 'GAIN', 'Curse', active_player='Bob')
+        self.event('Alice', 'GAIN', 'Smithy', active_player='Bob')
+        self.assertTrue(left().endswith(': 2x Secluded Shrine, 1x Wharf'), left())
+        call('set_kingdom_cards', 'G-1', ['Charlatan'])  # makes the Curse a Treasure
+        self.assertTrue(left().endswith(': 1x Wharf'), left())
+        call('set_kingdom_cards', 'G-1', ['Smithy'], replace=True)
+        self.assertIn('Secluded Shrine', left())
+        self.event('Alice', 'GAIN', 'Silver', active_player='Bob')
+        self.assertTrue(left().endswith(': 1x Wharf'), left())
+
     def test_kings_cache_triples(self):
         self.add_cards("King's Cache")
         self.event('Alice', 'PLAY', 'Gold', cause="King's Cache", quantity=3)
