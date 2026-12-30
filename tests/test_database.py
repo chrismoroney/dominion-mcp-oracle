@@ -372,6 +372,55 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('not recorded', call('set_attack_owner', 'G-1', hit, None))
         self.assertEqual(self.owners(), [None])
 
+    def test_plunder_effects_belong_to_the_right_player(self):
+        self.add_cards('Cutthroat', 'Search', 'Siren', 'Doubloons', 'Sword')
+        self.add_cards('Cursed', rules_text='Trait')
+        for card, cause in (('Sword', 'Cutthroat'), ('Sword', 'Search'), ('Gold', 'Doubloons'), ('Sword', 'Cursed')):
+            self.event('Bob', 'GAIN', card, active_player='Alice', cause=cause)
+        self.event('Bob', 'TRASH', 'Search', active_player='Alice', from_zone='IN_PLAY', cause='Search')
+        self.event('Bob', 'TRASH', 'Smithy', active_player='Alice', cause='Siren')
+        self.assertIn('No events', call('get_card_effects', 'Alice'))
+        self.event('Bob', 'DISCARD', 'Copper', active_player='Alice', cause='Cutthroat')
+        self.event('Bob', 'GAIN', 'Curse', active_player='Alice', cause='Siren')
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:], [
+            'Cutthroat:', '  - opponents: DISCARD 1x Copper in 1 game', 'Siren:', '  - opponents: GAIN 1x Curse in 1 game'])
+        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:], [
+            'Cursed (Trait):', '  - self: GAIN 1x Sword in 1 game', 'Cutthroat:', '  - self: GAIN 1x Sword in 1 game',
+            'Doubloons:', '  - self: GAIN 1x Gold in 1 game', 'Search:', '  - self: GAIN 1x Sword in 1 game',
+            '  - self: TRASH 1x Search in 1 game', 'Siren:', '  - self: TRASH 1x Smithy in 1 game'])
+
+    def test_frigate_owner(self):
+        self.attackers('Frigate')
+        hit = dict(from_zone='HAND', cause='Frigate')
+        self.event('Alice', 'STAY_IN_PLAY', 'Frigate')
+        self.assertIn("Saved as Alice (P001)'s Frigate", self.event('Bob', 'DISCARD', 'Copper', **hit))
+        self.event('Bob', 'PLAY', 'Frigate')
+        # Carol plays a Reaction on Bob's turn, with both Frigates out; then only Bob's is left on Alice's turn.
+        self.assertIn('Alice (P001) and Bob (P002) each have one', self.event('Carol', 'DISCARD', 'Copper', active_player='Bob', **hit))
+        self.event('Bob', 'STAY_IN_PLAY', 'Frigate')
+        self.assertIn("Saved as Bob (P002)'s", self.event('Carol', 'DISCARD', 'Copper', turn=2, active_player='Alice', **hit))
+        self.assertEqual(self.owners(), ['P001', None, 'P002'])
+        self.assertIn("self, from Alice's copy: DISCARD 1x Copper", call('get_card_effects', 'Bob'))
+        self.assertIn('  - opponents: DISCARD 1x Copper', call('get_card_effects', 'Alice'))
+        self.assertIn("self, from an opponent's copy: DISCARD 1x Copper", call('get_card_effects', 'Carol'))
+
+    def test_cards_that_left_play_on_another_turn_are_not_shown(self):
+        self.add_cards('Search', 'Cutthroat', 'Wharf', 'Sword')
+        self.event('Alice', 'STAY_IN_PLAY', 'Search', quantity=2)
+        self.event('Alice', 'STAY_IN_PLAY', 'Cutthroat')
+        self.event('Alice', 'STAY_IN_PLAY', 'Wharf')
+        self.event('Alice', 'PLAY', 'Copper', turn=2)
+        left = lambda: next(line for line in call('get_turn_log', 'G-1', 2).split('\n') if 'Still in play' in line)
+        self.assertIn('1x Cutthroat, 2x Search, 1x Wharf', left())
+        self.event('Alice', 'TRASH', 'Search', active_player='Bob', from_zone='IN_PLAY', cause='Search')
+        self.event('Alice', 'GAIN', 'Sword', active_player='Bob', cause='Cutthroat')
+        self.assertTrue(left().endswith(': 1x Search, 1x Wharf'), left())
+
+    def test_kings_cache_triples(self):
+        self.add_cards("King's Cache")
+        self.event('Alice', 'PLAY', 'Gold', cause="King's Cache", quantity=3)
+        self.assertIn("King's Cache tripled 1 card: Gold 1x in 1 game", call('get_repeated_cards', 'Alice'))
+
     def test_card_effects(self):
         self.assertIn('No events with a recorded cause', call('get_card_effects', 'Alice'))
         self.event('Bob', 'GAIN', 'Curse', active_player='Alice', from_zone='SUPPLY', cause='Witch')
