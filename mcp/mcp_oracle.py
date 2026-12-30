@@ -128,6 +128,12 @@ REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "King's Cache": 3, "Tiara":
 OMENS = ("Kitsune", "Mountain Shrine", "Poet", "River Shrine", "Rustic Village", "Tea House")
 SUN_TOKENS = {2: 5, 3: 8, 4: 10, 5: 12, 6: 13}  # by number of players
 
+# Sun tokens removed by event e, a play of an Omen. The Reckless Trait makes players follow a card's
+# instructions twice, so an Omen from that pile removes two each time.
+SUN_REMOVED_SQL = """e.quantity * CASE WHEN EXISTS (
+    SELECT 1 FROM gamekingdomcards tk JOIN cards trait ON trait.card_id = tk.card_id
+    WHERE tk.game_id = e.game_id AND tk.trait_pile_card_id = e.card_id AND trait.name = 'Reckless') THEN 2 ELSE 1 END"""
+
 # How to record each Prophecy once it is active.
 PROPHECY_RECORDING = {
     "Approaching Army": "It only adds coins, so there is nothing extra to record.",
@@ -244,6 +250,15 @@ def find_prophecies(cur, game_id: str) -> list[str]:
     """, (game_id,))
     return [row[0] for row in cur.fetchall()]
 
+def find_trait_piles(cur, game_id: str) -> dict[str, str | None]:
+    """The game's Traits, each with the name of the pile it is on, or None if that is not recorded."""
+    cur.execute("""
+        SELECT c.name, pile.name FROM gamekingdomcards k JOIN cards c ON c.card_id = k.card_id
+        LEFT JOIN cards pile ON pile.card_id = k.trait_pile_card_id
+        WHERE k.game_id = %s AND c.rules_text = 'Trait' ORDER BY c.name;
+    """, (game_id,))
+    return {row[0]: row[1] for row in cur.fetchall()}
+
 def count_starting_sun_tokens(cur, game_id: str) -> int | None:
     """Sun tokens the Prophecy starts with, or None for a number of players the rules do not cover."""
     cur.execute("SELECT COUNT(*) FROM gameplayers WHERE game_id = %s;", (game_id,))
@@ -262,8 +277,9 @@ def describe_prophecy_recording(cur, game_id: str, prophecy: str) -> str:
 
 def describe_sun_tokens(cur, game_id: str, plays: dict[str, int]) -> str:
     """Says how many Sun tokens are left after these just-recorded plays (card ID to quantity), or "" without Omens."""
-    cur.execute("SELECT card_id FROM cards WHERE name = ANY(%s) AND card_id = ANY(%s);", (list(OMENS), list(plays)))
-    removed = sum(plays[row[0]] for row in cur.fetchall())
+    cur.execute("SELECT card_id, name FROM cards WHERE name = ANY(%s) AND card_id = ANY(%s);", (list(OMENS), list(plays)))
+    omens = cur.fetchall()
+    removed = sum(plays[card_id] for card_id, _ in omens)
     if not removed:
         return ""
     prophecies, start = find_prophecies(cur, game_id), count_starting_sun_tokens(cur, game_id)
@@ -272,8 +288,10 @@ def describe_sun_tokens(cur, game_id: str, plays: dict[str, int]) -> str:
                 "which one it is and add it with set_kingdom_cards.")
     if start is None:
         return ""
-    cur.execute("""
-        SELECT COALESCE(SUM(e.quantity), 0) FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+    reckless = find_trait_piles(cur, game_id).get("Reckless")
+    removed += sum(plays[card_id] for card_id, name in omens if name == reckless)
+    cur.execute(f"""
+        SELECT COALESCE(SUM({SUN_REMOVED_SQL}), 0) FROM gameevents e JOIN cards c ON c.card_id = e.card_id
         WHERE e.game_id = %s AND e.action_type = 'PLAY' AND c.name = ANY(%s);
     """, (game_id, list(OMENS)))
     left, prophecy = start - int(cur.fetchone()[0]), prophecies[0]
@@ -445,10 +463,10 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
     ones would make every card look more popular. The switch is found from the recorded Omen plays;
     if they do not add up to it, every pile counts.
     """
-    cur.execute("""
+    cur.execute(f"""
         WITH omens AS (
             SELECT e.game_id, e.turn_number, e.event_id, COALESCE(e.active_player_id, e.player_id) AS player_id,
-                   SUM(e.quantity) OVER (PARTITION BY e.game_id ORDER BY e.event_id) AS removed
+                   SUM({SUN_REMOVED_SQL}) OVER (PARTITION BY e.game_id ORDER BY e.event_id) AS removed
             FROM gameevents e JOIN cards c ON c.card_id = e.card_id
             WHERE e.action_type = 'PLAY' AND c.name = ANY(%(omens)s)
               AND e.game_id IN (SELECT game_id FROM gamekingdomcards WHERE role = 'DIVINE_WIND')
@@ -1127,7 +1145,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     Riverboat: on the next turn, record PLAY of the set-aside card from SET_ASIDE, with cause Riverboat.
     Events: record BUY of the Event, then what it did with the Event as the cause. For Foresight, record
     SET_ASIDE from DECK, and DRAW from SET_ASIDE after the CLEANUP. Debt is not recorded.
-    Omens remove Sun tokens; the result says how many are left and when the Prophecy becomes active.
+    Omens remove Sun tokens (two if the Omen's pile is Reckless); the result says how many are left and when the Prophecy becomes active.
     """
     if not events:
         return "No events supplied; nothing recorded."
@@ -1408,6 +1426,10 @@ def check_kingdom(cur, game_id: str) -> str:
     if piles['RIVERBOAT'] and "Riverboat" not in names:
         problems.append("a card is set aside for Riverboat, but Riverboat is not in the Kingdom")
     warning = f" WARNING: {'; '.join(problems)}. Check with the user." if problems else ""
+    unplaced = [trait for trait, pile in find_trait_piles(cur, game_id).items() if pile is None]
+    if unplaced:
+        warning += (f" NOTE: which pile {' and '.join(unplaced)} {'is' if len(unplaced) == 1 else 'are'} on is not "
+                    "recorded. Ask the user and add it with trait_piles.")
     start = count_starting_sun_tokens(cur, game_id)
     if omens and len(prophecies) == 1 and start and not piles['DIVINE_WIND']:
         warning += f" {prophecies[0]} starts with {start} Sun tokens."
@@ -1415,10 +1437,13 @@ def check_kingdom(cur, game_id: str) -> str:
 
 @mcp.tool()
 def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = False,
-                      riverboat_card: str | None = None, divine_wind: bool = False) -> str:
+                      riverboat_card: str | None = None, divine_wind: bool = False,
+                      trait_piles: dict[str, str] | None = None) -> str:
     """Logs the 10 Kingdom cards, plus any Events, Traits and Prophecies in the game.
 
-    Which pile a Trait is on is not stored; keep it with add_game_note, e.g. "Cheap is on Smithy".
+    For Traits, say which pile each is on with trait_piles, e.g. {"Cheap": "Smithy"}; ask if the user
+    has not said. To add or correct only that, leave kingdom_cards empty. replace=True forgets the
+    recorded Trait piles, so give them again. An Omen on the Reckless pile removes two Sun tokens per play.
     Leave out basic cards such as Copper and Province. Platinum and Colony are set with
     start_smart_game or set_platinum_colony. Adds to the cards already recorded; set
     replace=True to correct the list by recording only these. Warns, without refusing,
@@ -1438,13 +1463,17 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = Fa
             riverboat_id = resolve_card_id(cur, riverboat_card) if riverboat_card else None
             if riverboat_id:
                 card_ids.append(riverboat_id)
-            if not card_ids:
+            trait_ids = {resolve_card_id(cur, trait): resolve_card_id(cur, pile)
+                         for trait, pile in (trait_piles or {}).items()}
+            if not card_ids and not trait_ids:
                 raise ValueError("No cards supplied.")
             if find_platinum_colony(cur, card_ids):
                 raise ValueError("Platinum and Colony are not Kingdom cards. Leave them out of this list and use "
                                  "set_platinum_colony to say whether the game includes them.")
             if divine_wind and riverboat_id:
                 raise ValueError("Record the card set aside for Riverboat in a separate call, without divine_wind.")
+            if divine_wind and trait_ids:
+                raise ValueError("Record Trait piles in a separate call, without divine_wind.")
             if divine_wind and "Divine Wind" not in find_prophecies(cur, game_id):
                 raise ValueError(f"Divine Wind is not the Prophecy recorded for {game_id}. Check with the user, and "
                                  "record it first if it is.")
@@ -1454,7 +1483,9 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = Fa
                 """, (game_id, divine_wind))
             cur.execute("SELECT card_id FROM gamekingdomcards WHERE game_id = %s;", (game_id,))
             recorded = [row[0] for row in cur.fetchall()]
-            cur.execute("SELECT card_id, name, rules_text FROM cards WHERE card_id = ANY(%s);", ([*recorded, *card_ids],))
+            card_ids += [trait_id for trait_id in trait_ids if trait_id not in recorded and trait_id not in card_ids]
+            cur.execute("SELECT card_id, name, rules_text FROM cards WHERE card_id = ANY(%s);",
+                        ([*recorded, *card_ids, *trait_ids.values()],))
             cards = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
             wrong = sorted({cards[card_id][0] for card_id in card_ids if cards[card_id][1] in NEVER_IN_KINGDOM})
             if wrong:
@@ -1466,13 +1497,24 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = Fa
             if repeated:
                 raise ValueError(f"Listed twice or already recorded: {', '.join(repeated)}. List only new cards, or "
                                  "set replace=True with the full list.")
+            for trait_id, pile_id in trait_ids.items():
+                trait, pile = cards[trait_id], cards[pile_id]
+                if trait[1] != "Trait":
+                    raise ValueError(f"{trait[0]} is not a Trait. Give trait_piles as Trait to card, e.g. "
+                                     '{"Cheap": "Smithy"}.')
+                if pile[1] in LANDSCAPES or pile_id == riverboat_id or pile_id not in (*recorded, *card_ids):
+                    raise ValueError(f"{trait[0]} cannot be on {pile[0]}, which is not a Kingdom pile recorded for {game_id}.")
             for valid_id in card_ids:
                 role = "RIVERBOAT" if valid_id == riverboat_id else "DIVINE_WIND" if divine_wind else None
                 cur.execute("INSERT INTO gamekingdomcards (game_id, card_id, role) VALUES (%s, %s, %s);",
                             (game_id, valid_id, role))
+            for trait_id, pile_id in trait_ids.items():
+                cur.execute("UPDATE gamekingdomcards SET trait_pile_card_id = %s WHERE game_id = %s AND card_id = %s;",
+                            (pile_id, game_id, trait_id))
             warning = check_kingdom(cur, game_id)
         conn.commit()
-        return f"Successfully logged {len(card_ids)} kingdom cards for {game_id}.{warning}"
+        placed = "".join(f" {cards[trait_id][0]} is on {cards[pile_id][0]}." for trait_id, pile_id in trait_ids.items())
+        return f"Successfully logged {len(card_ids)} kingdom cards for {game_id}.{placed}{warning}"
     except Exception as e:
         conn.rollback()
         return f"Error: {e}"
@@ -1491,8 +1533,9 @@ def get_prophecy_status(game_id: str) -> str:
         if not cur.fetchone():
             return f"Game {game_id} was not found."
         prophecies, start = find_prophecies(cur, game_id), count_starting_sun_tokens(cur, game_id)
-        cur.execute("""
-            SELECT e.player_id, p.first_name, e.turn_number, e.extra_turn, e.active_player_id, c.name, e.quantity
+        cur.execute(f"""
+            SELECT e.player_id, p.first_name, e.turn_number, e.extra_turn, e.active_player_id, c.name, e.quantity,
+                   {SUN_REMOVED_SQL} AS removes
             FROM gameevents e JOIN cards c ON c.card_id = e.card_id JOIN players p ON p.player_id = e.player_id
             WHERE e.game_id = %s AND e.action_type = 'PLAY' AND c.name = ANY(%s) ORDER BY e.event_id;
         """, (game_id, list(OMENS)))
@@ -1503,7 +1546,7 @@ def get_prophecy_status(game_id: str) -> str:
         prophecy, removed, by_player, active = prophecies[0], 0, {}, None
         for play in plays:
             # Omens still being played after the last token do nothing to the Prophecy.
-            taken = play['quantity'] if start is None else min(play['quantity'], start - removed)
+            taken = play['removes'] if start is None else min(play['removes'], start - removed)
             removed += taken
             who = f"{play['first_name']} ({play['player_id']})"
             if taken:
@@ -1520,6 +1563,12 @@ def get_prophecy_status(game_id: str) -> str:
             lines.append(f"Not active yet: {start - removed} of {start} Sun tokens left.")
         if by_player:
             lines.append("Sun tokens removed: " + ", ".join(f"{who} {count}" for who, count in by_player.items()) + ".")
+        traits = find_trait_piles(cur, game_id)
+        if "Reckless" in traits and traits["Reckless"] is None:
+            lines.append("Which pile Reckless is on is not recorded. If it is on an Omen, this count is too low: ask the "
+                         "user and add it with set_kingdom_cards and trait_piles.")
+        elif traits.get("Reckless") in OMENS:
+            lines.append(f"{traits['Reckless']} is on the Reckless pile, so each play of it removes two.")
         return "\n".join(lines)
     return run_analysis(None, analyze)
 
@@ -1985,7 +2034,7 @@ def add_game_note(game_id: str, note: str) -> str:
 
 @mcp.tool()
 def get_game_notes(game_id: str) -> str:
-    """Retrieves whether a game uses Platinum and Colony, plus its context notes.
+    """Retrieves whether a game uses Platinum and Colony, which piles its Traits are on, and its context notes.
 
     Notes include any simulation labels. Consult before interpreting a game's history; absence of a simulation note
     does not prove events were observed. Notes do not filter statistics.
@@ -1995,9 +2044,11 @@ def get_game_notes(game_id: str) -> str:
         with conn.cursor() as cur:
             cur.execute("SELECT notes, uses_platinum_colony FROM games WHERE game_id = %s;", (game_id,))
             row = cur.fetchone()
+            traits = find_trait_piles(cur, game_id) if row else {}
         if not row:
             return f"Game {game_id} was not found."
-        return f"{describe_platinum_colony(row[1])}\n{row[0] or 'No notes recorded.'}"
+        piles = "".join(f"\n{trait} is on {pile or 'a pile that was not recorded'}." for trait, pile in traits.items())
+        return f"{describe_platinum_colony(row[1])}{piles}\n{row[0] or 'No notes recorded.'}"
     finally:
         conn.close()
 
