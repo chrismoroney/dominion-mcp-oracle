@@ -402,7 +402,8 @@ def find_lasting_attackers(cur, game_id: str, event_ids: list[int]) -> dict[int,
                 AND l.action_type = 'STAY_IN_PLAY'
                 AND l.turn_number = a.attack_turn - CASE WHEN a.victim_seat > a.seat_order THEN 1 ELSE 0 END
                 AND l.extra_turn = (SELECT MAX(e.extra_turn) FROM events e
-                                    WHERE e.active_player_id = l.player_id AND e.turn_number = l.turn_number))
+                                    WHERE e.active_player_id = l.player_id AND e.turn_number = l.turn_number)
+                AND (l.turn_number, l.player_id) NOT IN (SELECT turn_number, player_id FROM unrecorded))
         ORDER BY a.event_id, a.seat_order;
     """, {'game': game_id, 'events': list(event_ids)})
     found = {event_id: [] for event_id in event_ids}
@@ -523,6 +524,8 @@ def check_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_
                         events: list[tuple]) -> tuple[list[tuple], int]:
     """Checks the reported owners of Corsair, Blockade and Frigate. Returns the events and how many are such hits.
 
+    Also refuses a card set aside by Blockade that is not recorded as gained.
+
     Each event is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id). Several Curses
     in one event are split when they can come from different players' Blockades.
     """
@@ -534,6 +537,10 @@ def check_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_
     checked, hits = [], 0
     for action, card_id, quantity, from_zone, cause_id, to_zone, owner_id in events:
         cause = names.get(cause_id)
+        if cause == "Blockade" and action == "SET_ASIDE":
+            raise ValueError("Blockade gains the card it sets aside. Record it as one GAIN with to_zone SET_ASIDE instead of a "
+                             "SET_ASIDE, or it is missing from the player's deck. If the GAIN is already recorded without "
+                             "that to_zone, replace it.")
         hit = is_lasting_hit(cause, action, names.get(card_id), to_zone, player_id == active_id)
         if owner_id and not hit:
             raise ValueError("cause_player is only for a card trashed to an opponent's Corsair or a Curse from an opponent's "
@@ -1121,8 +1128,9 @@ class RecordedEvent(BaseModel):
         "so; it is filled in when the log shows whose it was. Leave out for every other card."))
 
 
-# Turns that gave the player an extra turn for which nothing was recorded. Everything in play was discarded in it,
-# or STAY_IN_PLAY would have been recorded. An extra turn with an empty hand can leave nothing to record.
+# Turns that gave the player an extra turn for which no event was recorded. Everything in play was discarded in it,
+# or STAY_IN_PLAY would have been recorded. An extra turn with an empty hand can leave nothing to record, and one
+# where nothing was played can leave only its starting hand.
 UNRECORDED_EXTRA_TURNS = """
     SELECT DISTINCT given.turn_number, given.player_id
     FROM gameevents given JOIN cards c ON c.card_id = given.card_id
@@ -1130,8 +1138,6 @@ UNRECORDED_EXTRA_TURNS = """
       AND (c.name, given.action_type) IN (('Journey', 'BUY'), ('Outpost', 'PLAY'))
       AND NOT EXISTS (SELECT 1 FROM gameevents x WHERE x.game_id = given.game_id AND x.extra_turn > 0
                         AND x.turn_number = given.turn_number AND x.active_player_id = given.player_id)
-      AND NOT EXISTS (SELECT 1 FROM turnstartinghands x WHERE x.game_id = given.game_id AND x.extra_turn > 0
-                        AND x.turn_number = given.turn_number AND x.player_id = given.player_id)
 """
 
 
@@ -1564,7 +1570,8 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     of Wharf. The starting hand is the hand before those effects.
     Mats and set-aside cards: record SET_ASIDE with the cause, e.g. Island: SET_ASIDE Island from
     IN_PLAY and Province from HAND, both because of Island; Native Village: SET_ASIDE from DECK. These
-    cards still belong to the player and count in final decks. When they go to the hand (Native
+    cards still belong to the player and count in final decks. Blockade gains its card: record one GAIN with
+    to_zone SET_ASIDE because of Blockade, not a SET_ASIDE. When they go to the hand (Native
     Village, Haven, Blockade), record DRAW from SET_ASIDE.
 
     An opponent's Corsair, Blockade or Frigate hurts players on their own turns: record TRASH of the Silver or
@@ -2277,7 +2284,10 @@ def find_empty_extra_turns(cur, game_id: str, turn_number: int) -> list[str]:
     cur.execute(f"""
         SELECT gp.player_id FROM ({UNRECORDED_EXTRA_TURNS}) t
         JOIN gameplayers gp ON gp.game_id = %(game)s AND gp.player_id = t.player_id
-        WHERE t.turn_number = %(turn)s AND EXISTS (
+        WHERE t.turn_number = %(turn)s
+          AND NOT EXISTS (SELECT 1 FROM turnstartinghands h WHERE h.game_id = %(game)s AND h.extra_turn > 0
+                            AND h.turn_number = t.turn_number AND h.player_id = t.player_id)
+          AND EXISTS (
             SELECT 1 FROM gameevents later JOIN gameplayers lp ON lp.game_id = later.game_id AND lp.player_id = later.active_player_id
             WHERE later.game_id = %(game)s AND (later.turn_number, lp.seat_order) > (t.turn_number, gp.seat_order))
         ORDER BY gp.seat_order;

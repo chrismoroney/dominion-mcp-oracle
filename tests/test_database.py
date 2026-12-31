@@ -171,6 +171,33 @@ class DatabaseTests(unittest.TestCase):
         self.event('Bob', 'DISCARD', 'Copper', from_zone='HAND', cause='Frigate')
         self.assertEqual(self.owners(), [None])
 
+    def test_extra_turn_with_only_a_starting_hand(self):
+        """Nothing stayed in play after it, but the hand shows that the turn was recorded."""
+        self.attackers('Outpost')
+        for card in ('Outpost', 'Corsair'):
+            self.event('Alice', 'PLAY', card)
+            self.event('Alice', 'STAY_IN_PLAY', card)
+        call('log_starting_hand', 'G-1', 'Alice', 1, {'Estate': 3}, extra_turn=1)
+        self.event('Bob', 'TRASH', 'Silver', from_zone='IN_PLAY', cause='Corsair')
+        self.assertEqual(self.owners(), [None])
+        self.event('Alice', 'BUY', 'Silver', turn=2)
+        self.assertNotIn('Still in play', call('get_turn_log', 'G-1', 2))
+        self.assertNotIn('Nothing recorded for the extra turn', call('get_turn_log', 'G-1', 1))
+
+    def test_lighthouse_is_gone_after_an_empty_extra_turn(self):
+        for outpost, owner in ((False, None), (True, 'P002')):
+            with self.subTest(outpost=outpost):
+                if not outpost:
+                    self.attackers('Lighthouse', 'Outpost')
+                self.run_sql('DELETE FROM gameevents')
+                if outpost:
+                    self.event('Alice', 'PLAY', 'Outpost')
+                self.event('Alice', 'STAY_IN_PLAY', 'Lighthouse')
+                self.event('Bob', 'PLAY', 'Corsair')
+                self.event('Bob', 'STAY_IN_PLAY', 'Corsair')
+                self.event('Alice', 'TRASH', 'Silver', turn=2, from_zone='IN_PLAY', cause='Corsair')
+                self.assertEqual(self.owners(), [owner])
+
     def test_later_seat_without_the_last_turn_had_one_fewer(self):
         for player, turn in (('Alice', 1), ('Alice', 2), ('Bob', 2), ('Alice', 3)):
             self.event(player, 'BUY', 'Silver', turn=turn)
@@ -321,6 +348,16 @@ class DatabaseTests(unittest.TestCase):
         self.event('Alice', 'GAIN', 'Island')
         self.event('Alice', 'SET_ASIDE', 'Island', from_zone='IN_PLAY', cause='Island')
         self.event('Alice', 'SET_ASIDE', 'Estate', from_zone='HAND', cause='Island')
+        result = self.finish((5, 3))
+        self.assertIn('- P001: 7 Copper, 3 Estate, 1 Island', result)
+        self.assertNotIn('WARNING', result)
+
+    def test_card_gained_with_blockade_is_in_the_deck(self):
+        self.add_cards('Blockade')
+        self.add_cards('Island', victory=True)
+        self.assertIn('Failed', self.event('Alice', 'SET_ASIDE', 'Island', from_zone='SUPPLY', cause='Blockade'))
+        self.event('Alice', 'GAIN', 'Island', from_zone='SUPPLY', to_zone='SET_ASIDE', cause='Blockade')
+        self.event('Alice', 'DRAW', 'Island', turn=2, from_zone='SET_ASIDE', cause='Blockade')
         result = self.finish((5, 3))
         self.assertIn('- P001: 7 Copper, 3 Estate, 1 Island', result)
         self.assertNotIn('WARNING', result)
