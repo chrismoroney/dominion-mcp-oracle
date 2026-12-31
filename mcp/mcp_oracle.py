@@ -996,6 +996,7 @@ def get_card_effects(player_identifier: str, cause: str | None = None, include_t
     for the player who was hurt, as "from an opponent's copy"; do not guess whose it was. Set
     cause to one card's name to see only that card. The cause is optional when recording,
     so these are minimum counts: say so, and never treat a missing cause as "it never happened".
+    Victory tokens (VP_TOKEN) count for the card that gave them, even without a cause.
     When several players had the same Corsair, Blockade or Frigate in play, the hit is listed for each
     of them as "from this or another player's copy", so do not add those lines up across players.
     For Masquerade, each passed card is counted twice: as PASS for the giver and RECEIVE for the
@@ -1006,13 +1007,14 @@ def get_card_effects(player_identifier: str, cause: str | None = None, include_t
     def analyze(cur, player_id):
         cause_id = resolve_card_id(cur, cause) if cause else None
         source = f"""
-            FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
+            FROM gameevents e  -- the card of a VP_TOKEN event is what gave the tokens
+            JOIN cards cause ON cause.card_id = COALESCE(e.cause_card_id, CASE WHEN e.action_type = 'VP_TOKEN' THEN e.card_id END)
             JOIN games g ON g.game_id = e.game_id
             JOIN cards c ON c.card_id = e.card_id
             LEFT JOIN players owner ON owner.player_id = e.cause_player_id
             WHERE (CASE WHEN {OWN_EFFECT_SQL}
                         THEN e.player_id ELSE e.active_player_id END = %s OR e.cause_player_id = %s)
-              AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
+              AND cause.card_id = COALESCE(%s, cause.card_id)
         """
         source_params = (list(OWN_EFFECT_CARDS), player_id, player_id, cause_id)
         cur.execute(f"SELECT DISTINCT e.game_id {source} AND g.is_test;", source_params)
@@ -1319,10 +1321,11 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
 
 def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, int],
                     bought: dict[str, int]) -> dict[str, int]:
-    """Guesses the fewest Treasures that pay for the buys. All keys are card IDs.
+    """Guesses the fewest Treasures that pay for the buys. All keys are card IDs; available has only Treasures.
 
     Considers every available Treasure worth a fixed amount, highest first. Treasures with
-    a variable value, such as Bank, have plus_coin 0 and are never guessed.
+    a variable value, such as Bank, have plus_coin 0 and are never guessed. Curses are only
+    available here in games with Charlatan, which makes them Treasures worth 1.
     """
     def card_value(card_id, column):
         cur.execute(f"SELECT {column} FROM cards WHERE card_id = %s;", (card_id,))
@@ -1333,8 +1336,8 @@ def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, in
     needed -= sum(card_value(card_id, 'plus_coin') * qty for card_id, qty in played_actions.items() if qty > 0)
 
     cur.execute("""
-        SELECT card_id, plus_coin FROM cards WHERE is_treasure AND plus_coin > 0 AND card_id = ANY(%s)
-        ORDER BY plus_coin DESC, card_id;
+        SELECT card_id, CASE WHEN name = 'Curse' THEN 1 ELSE plus_coin END AS value FROM cards
+        WHERE card_id = ANY(%s) AND (plus_coin > 0 OR name = 'Curse') ORDER BY value DESC, card_id;
     """, (list(available),))
     used = {}
     for card_id, value in cur.fetchall():
@@ -1345,6 +1348,27 @@ def infer_treasures(cur, available: dict[str, int], played_actions: dict[str, in
             used[card_id] = quantity
             needed -= quantity * value
     return used
+
+
+def describe_hidden_leftovers(cur, held: dict[str, int], played: dict[str, int]) -> str:
+    """Names Actions that may be missing from CLEANUP because a Throne Room or similar card played one copy again.
+
+    held is the hand plus the cards drawn. Totals do not say whether two plays were one copy or two.
+    """
+    cur.execute("SELECT card_id, name FROM cards WHERE name = ANY(%s) AND card_id = ANY(%s);",
+                (list(REPEAT_CARDS), [card_id for card_id, quantity in played.items() if quantity]))
+    repeaters = dict(cur.fetchall())
+    if not repeaters:
+        return ""
+    times = max(max(REPEAT_CARDS[name], 2) for name in repeaters.values())
+    hidden = [card_id for card_id, quantity in played.items()
+              if card_id not in repeaters and quantity >= times and held.get(card_id, 0) > -(-quantity // times)]
+    if not hidden:
+        return ""
+    cur.execute("SELECT name FROM cards WHERE card_id = ANY(%s) ORDER BY name;", (hidden,))
+    return (f" NOTE: {' and '.join(row[0] for row in cur.fetchall())} may have been left in hand without a CLEANUP, since "
+            f"each play was counted as a separate copy and {' and '.join(sorted(repeaters.values()))} can play one copy "
+            "again. Ask the user; if a copy was left, add its CLEANUP with log_game_event.")
 
 
 @mcp.tool()
@@ -1362,7 +1386,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
     are recorded exactly as given, even beyond the cost of the buys. If a Treasure was
     held but not played, or none were played, say so with a zero, e.g. {"Copper": 0}.
     Only when played_cards names no Treasure at all are Treasure plays inferred from the
-    cost of the buys; that can undercount, and the result says when it happened.
+    cost of the buys; that can undercount, and the result says when it happened. With Charlatan in
+    the recorded Kingdom, Curses are Treasures too.
 
     Groups inserts: Action PLAYS -> DRAWs -> Treasure PLAYS -> BUYS -> CLEANUP.
     Set auto_cleanup=False for turns with trash/discard effects, then record actual
@@ -1414,7 +1439,12 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
                 VALUES (%s, %s, %s, %s, %s, %s);
             """, (game_id, actual_player_id, turn_number, card_id, quantity, extra_turn))
 
-        cur.execute("SELECT card_id FROM cards WHERE is_treasure AND card_id = ANY(%s);", (list({*hand, *draws, *played}),))
+        cur.execute("""
+            SELECT c.card_id FROM cards c WHERE c.card_id = ANY(%s)
+              AND (c.is_treasure OR (c.name = 'Curse' AND EXISTS (  -- Charlatan makes Curses Treasures for the whole game
+                  SELECT 1 FROM gamekingdomcards k JOIN cards kc ON kc.card_id = k.card_id
+                  WHERE k.game_id = %s AND kc.name = 'Charlatan')));
+        """, (list({*hand, *draws, *played}), game_id))
         treasure_ids = {row[0] for row in cur.fetchall()}
         played_treasures = {k: v for k, v in played.items() if k in treasure_ids}
         played_actions = {k: v for k, v in played.items() if k not in treasure_ids}
@@ -1429,6 +1459,7 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
         for card_id in draws:
             log_event('DRAW', card_id, 1)
             leftovers[card_id] = leftovers.get(card_id, 0) + 1
+        hidden = describe_hidden_leftovers(cur, leftovers, played_actions) if auto_cleanup and played_actions else ""
         for card_id, quantity in played_actions.items():
             if card_id in leftovers:
                 leftovers[card_id] -= quantity
@@ -1436,7 +1467,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
         # 4. THIRD: Log Treasures as reported, inferring them only if none were named
         inferred = not played_treasures and any(leftovers.get(card_id, 0) > 0 for card_id in treasure_ids)
         if inferred:
-            played_treasures = infer_treasures(cur, leftovers, played_actions, bought)
+            available = {card_id: quantity for card_id, quantity in leftovers.items() if card_id in treasure_ids}
+            played_treasures = infer_treasures(cur, available, played_actions, bought)
         for card_id, quantity in played_treasures.items():
             if quantity > 0:
                 log_event('PLAY', card_id, quantity)
@@ -1461,7 +1493,7 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
                     f"{describe_empty_hand(actual_player_id, extra_turn)}")
         warning = (" WARNING: no Treasures were listed, so Treasure plays were inferred from the "
                    "cost of the buys and may be too low. Confirm with the user.") if inferred else ""
-        return f"Successfully logged full {describe_turn(turn_number, actual_player_id, None, extra_turn)} for {actual_player_id}.{warning}{sun_tokens}"
+        return f"Successfully logged full {describe_turn(turn_number, actual_player_id, None, extra_turn)} for {actual_player_id}.{warning}{hidden}{sun_tokens}"
         
     except Exception as e:
         conn.rollback()

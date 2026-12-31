@@ -50,6 +50,7 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
   (`{"Copper": 0}`) to report that none were played. If no Treasure is listed, it infers
   the fewest needed to pay for the buys and returns a warning, since that can undercount.
   Any Treasure with a fixed value can be guessed, including Platinum, but not variable ones like Bank.
+  If Charlatan is in the recorded Kingdom, Curses count as Treasures worth 1.
 - `get_player_stats` now counts only games with a recorded placement, and leaves out test
   games. Turn logs list events in recorded order.
 
@@ -172,7 +173,8 @@ Throne Room on Smithy, record the first play from `HAND` and the second from `IN
 caused by Throne Room. A card trashed from `SUPPLY` (Lurker) does not count against the
 player's deck. If a card was gained and then trashed (Watchtower), record a `GAIN`, then a
 `TRASH` from `DISCARD`. `get_card_effects(player_identifier, cause)` counts what a player's cards caused
-on their own turns.
+on their own turns. Victory tokens count for the card that gave them, which is the card of the
+`VP_TOKEN` event, so they need no cause.
 
 ### Where cards ended up
 
