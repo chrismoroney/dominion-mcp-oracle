@@ -408,6 +408,39 @@ it was not recorded.
 - Card values are in `FIXED_VP` and `score_deck` in `mcp/mcp_oracle.py`. When adding an
   expansion, add its Victory cards there. Until then, decks holding them are not checked.
 
+## Checking a recorded game
+
+`check_game(game_id)` looks for signs that a game was recorded wrongly. Run it after every test game. It
+only reads the database, needs no migration, and works for unfinished games too (scores and decks are then skipped).
+It reports:
+
+- a player playing, trashing, discarding or passing more copies of a card than they could own by then
+- more copies of a card gained than its pile holds (`pile_size`)
+- turns that are missing or were recorded out of seating order
+- cards still shown in play that should have left
+- cards bought or gained that are not in the recorded Kingdom
+- saved scores or final decks that do not match the log
+
+Each finding gives the turn, player and `event_id` where there is one, so a wrong event can be removed with
+`remove_game_event`. Missing turns, scores and final decks have no event of their own; they name related events where possible.
+
+- **Likely mistake:** the records contradict each other.
+- **Worth checking:** probably wrong, but there can be a good reason.
+- **The log cannot tell:** not counted as mistakes. Usually `from_zone`, `cause`, the seating order or part of the Kingdom
+  was not recorded. For example, two plays of one Smithy without a cause may be a Throne Room.
+
+It prefers missing a problem over a false alarm:
+
+- Only the first problem with a player's copies of a card is reported. Run it again after fixing something.
+- Events added after a later turn was recorded count for any point in their own turn.
+- Starting hands, draws, clean-up and reveals are not checked against the deck.
+- Decks start from 7 Copper and 3 Estate, as in `finish_game`.
+
+The rules are in `GameCheck` in `mcp/mcp_oracle.py`. Decks, cards in play, missing turns and scores come from the same helpers as
+`finish_game` and `get_turn_log`. When adding an expansion, look at the card lists above `pile_size`: cards that play others again
+(`REPLAYING_CARDS`) or without owning them (`BORROWING_CARDS`), that trash from the Supply (`SUPPLY_TRASHING_CARDS`), give
+victory tokens (`TOKEN_CARDS`) or are Durations that always leave after one turn (`ONE_TURN_DURATIONS`).
+
 ## Starting games with unrecognized players
 
 `start_smart_game` no longer registers unknown names automatically, because a typo

@@ -1175,8 +1175,8 @@ def drop_finished_repeaters(stayed: dict[str, int], left: dict[str, int], plays:
     return {card: count for card, count in left.items() if count}
 
 
-def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
-    """e.g. "1x Wharf": cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
+def count_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> dict[str, int]:
+    """e.g. {"Wharf": 1}: cards recorded as STAY_IN_PLAY since the start of this player's previous turn.
 
     Never looks back further than the turn before, so gaps in the log do not show stale cards. Leaves out
     cards that left play on another player's turn: a trashed Search or Cage, Cutthroats once they gave Loot, and
@@ -1232,6 +1232,11 @@ def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int,
             ORDER BY e.turn_number DESC, e.extra_turn DESC, e.event_id DESC;
         """, (game_id, player_id, player_id, turn_number, extra_turn, list(stayed)))
         left = drop_finished_repeaters(stayed, left, cur.fetchall())
+    return left
+
+def find_cards_left_in_play(cur, game_id: str, player_id: str, turn_number: int, extra_turn: int) -> str:
+    """The same as text, e.g. "1x Wharf"."""
+    left = count_cards_left_in_play(cur, game_id, player_id, turn_number, extra_turn)
     return ", ".join(f"{count}x {name}" for name, count in left.items())
 
 
@@ -2303,23 +2308,29 @@ def check_tiebreaks(scores: dict[str, int], ranks: dict[str, int], turns: dict[s
         if turns[a] < turns[b] and ranks[a] >= ranks[b]:
             raise ValueError(f"{counts}, so {a} places higher. {fix}")
 
+STARTING_DECK = {"Copper": 7, "Estate": 3}
+
+# How each event changes the deck of the player it happened to.
+DECK_CHANGES_SQL = """
+    SELECT e.event_id, e.player_id, e.card_id,
+           CASE WHEN e.action_type IN ('BUY', 'GAIN', 'RECEIVE') THEN e.quantity ELSE -e.quantity END AS change
+    FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+    WHERE e.game_id = %(game)s AND c.rules_text IS DISTINCT FROM 'Event'
+      AND e.action_type IN ('BUY', 'GAIN', 'RECEIVE', 'TRASH', 'RETURN', 'PASS')
+      AND NOT (e.action_type = 'TRASH' AND e.from_zone IS NOT DISTINCT FROM 'SUPPLY')
+"""
+
 def calculate_final_decks(cur, game_id: str, roster: set[str]) -> dict[str, dict[str, int]]:
     """Works out decks from a 7 Copper, 3 Estate start plus recorded gains, minus losses.
 
     Events are bought but never enter a deck, so they are left out. So are cards trashed
     straight from the Supply (e.g. by Lurker), which the player never owned.
     """
-    copper, estate = resolve_card_id(cur, "Copper"), resolve_card_id(cur, "Estate")
-    decks = {player_id: {copper: 7, estate: 3} for player_id in roster}
-    cur.execute("""
-        SELECT e.player_id, e.card_id,
-               SUM(CASE WHEN e.action_type IN ('BUY', 'GAIN', 'RECEIVE') THEN e.quantity ELSE -e.quantity END)
-        FROM gameevents e JOIN cards c ON c.card_id = e.card_id
-        WHERE e.game_id = %s AND c.rules_text IS DISTINCT FROM 'Event'
-          AND e.action_type IN ('BUY', 'GAIN', 'RECEIVE', 'TRASH', 'RETURN', 'PASS')
-          AND NOT (e.action_type = 'TRASH' AND e.from_zone IS NOT DISTINCT FROM 'SUPPLY')
-        GROUP BY e.player_id, e.card_id;
-    """, (game_id,))
+    start = {resolve_card_id(cur, name): quantity for name, quantity in STARTING_DECK.items()}
+    decks = {player_id: dict(start) for player_id in roster}
+    cur.execute(f"""
+        SELECT player_id, card_id, SUM(change) FROM ({DECK_CHANGES_SQL}) changes GROUP BY player_id, card_id;
+    """, {'game': game_id})
     for player_id, card_id, change in cur.fetchall():
         if player_id in decks:
             decks[player_id][card_id] = decks[player_id].get(card_id, 0) + int(change)
@@ -2335,9 +2346,12 @@ def score_deck(cards: dict[str, int]) -> int:
     points += cards.get("Gardens", 0) * (sum(cards.values()) // 10)
     return points + cards.get("Duke", 0) * cards.get("Duchy", 0)
 
-def check_scores(cur, game_id: str, scores: dict[str, int], saved: dict[str, dict[str, int]],
-                 calculated: dict[str, dict[str, int]]) -> str:
-    """Describes scores that differ from the final deck plus victory tokens, or returns ""."""
+def find_score_problems(cur, game_id: str, scores: dict[str, int], saved: dict[str, dict[str, int]],
+                        calculated: dict[str, dict[str, int]]) -> list[tuple[str, int | None, str]]:
+    """Scores that differ from the final deck plus victory tokens: (player ID, expected score, description).
+
+    The expected score is None if it cannot be worked out.
+    """
     decks = {**calculated, **saved}
     cur.execute("SELECT card_id, name, is_victory FROM cards WHERE card_id = ANY(%s);",
                 (list({card_id for deck in decks.values() for card_id in deck}),))
@@ -2353,17 +2367,24 @@ def check_scores(cur, game_id: str, scores: dict[str, int], saved: dict[str, dic
         unknown = sorted(name for name, is_victory in (cards[card_id] for card_id in deck)
                          if is_victory and name not in FIXED_VP and name not in VARIABLE_VP)
         if unknown:
-            problems.append(f"  - {player_id}: not checked, because the value of {', '.join(unknown)} is not known")
+            problems.append((player_id, None, f"not checked, because the value of {', '.join(unknown)} is not known"))
             continue
         expected = score_deck(named) + tokens.get(player_id, 0)
         if expected != scores[player_id]:
             source = "saved final deck" if player_id in saved else "deck calculated from the log"
-            problems.append(f"  - {player_id}: reported {scores[player_id]} VP, but the {source} gives {score_deck(named)}"
-                            f" and recorded victory tokens add {tokens.get(player_id, 0)}, for {expected}")
+            problems.append((player_id, expected,
+                             f"reported {scores[player_id]} VP, but the {source} gives {score_deck(named)}"
+                             f" and recorded victory tokens add {tokens.get(player_id, 0)}, for {expected}"))
+    return problems
+
+def check_scores(cur, game_id: str, scores: dict[str, int], saved: dict[str, dict[str, int]],
+                 calculated: dict[str, dict[str, int]]) -> str:
+    """Describes scores that differ from the final deck plus victory tokens, or returns ""."""
+    problems = find_score_problems(cur, game_id, scores, saved, calculated)
     if not problems:
         return ""
     return ("\nWARNING: the scores were recorded as reported, but these do not add up. Check the score, final deck and "
-            "victory tokens with the user:\n" + "\n".join(problems))
+            "victory tokens with the user:\n" + "\n".join(f"  - {player_id}: {text}" for player_id, _, text in problems))
 
 def describe_decks(cur, decks: dict[str, dict[str, int]]) -> str:
     cur.execute("SELECT card_id, name FROM cards WHERE card_id = ANY(%s);",
@@ -2494,6 +2515,562 @@ def finish_game(game_id: str, winner_identifier: str | None,
         return f"Failed to finish game: {e}"
     finally:
         conn.close()
+
+
+# ==========================================
+# CHECKING A RECORDED GAME
+# ==========================================
+
+# These can play a card that the player does not own, or that stays where it is.
+BORROWING_CARDS = ("Band of Misfits", "Captain", "Necromancer", "Overlord", "Riverboat", "Way of the Mouse")
+# Cards from other expansions that play a card again, besides REPEAT_CARDS.
+REPLAYING_CARDS = (*REPEAT_CARDS, "Citadel", "Crown", "Disciple", "Ghost", "Mastermind", "Procession", "Royal Carriage",
+                   "Scepter", "Specialist")
+# These trash straight from the Supply, so the player may never have owned the card.
+SUPPLY_TRASHING_CARDS = ("Lurker", "Salt the Earth")
+# Decks are calculated from 7 Copper and 3 Estate, so these other starting cards cannot be checked.
+OTHER_STARTING_CARDS = ("Cursed Gold", "Goat", "Haunted Mirror", "Hovel", "Lucky Coin", "Magic Lamp", "Necropolis",
+                        "Overgrown Estate", "Pasture", "Pouch")
+# These are always discarded on their owner's next turn, so they stay longer only if played again.
+ONE_TURN_DURATIONS = ("Astrolabe", "Blockade", "Caravan", "Contract", "Corsair", "Fishing Village", "Frigate", "Grotto",
+                      "Haven", "Highwayman", "Lighthouse", "Merchant Ship", "Monkey", "Pirate", "Rope", "Sailor",
+                      "Sea Witch", "Stowaway", "Tactician", "Tide Pools", "Wharf")
+# These stay in play only together with a Duration they played.
+STAYS_WITH_ANOTHER_CARD = ("Throne Room", "King's Court", "King's Cache", "Tiara")
+TOKEN_CARDS = ("Bishop", "Goons", "Investment", "Monument", "Collection")
+BASIC_CARDS = ("Copper", "Silver", "Gold", "Platinum", "Estate", "Duchy", "Province", "Colony", "Curse")
+LIKELY, WORTH_CHECKING, UNCLEAR = "Likely mistake", "Worth checking", "The log cannot tell"
+
+def pile_size(event: dict, players: int) -> int | None:
+    """How many copies of this event's card there are to gain, or None if that is not known."""
+    name = event['card']
+    if event['kind'] == "Loot":
+        return 2
+    if players not in SUN_TOKENS or event['kind'] in LANDSCAPES:
+        return None
+    victory, sets = 8 if players == 2 else 12, 2 if players > 4 else 1  # large games add a second set of Treasures
+    sizes = {"Copper": 60 * sets - 7 * players, "Silver": 40 * sets, "Gold": 30 * sets, "Platinum": 12,
+             "Province": {5: 15, 6: 18}.get(players, victory), "Curse": 10 * (players - 1), "Port": 12, "Rats": 20}
+    if name in sizes:
+        return sizes[name]
+    if event['is_victory'] or name in FIXED_VP or name in VARIABLE_VP:
+        return victory
+    # Without a recorded type it could be a Victory card, whose pile can be larger.
+    return 10 if event['is_action'] or event['is_treasure'] else 12
+
+def turns_out_of_order(positions: list[tuple]) -> list[int]:
+    """Indexes to leave out so that the rest are in increasing order, as few as possible."""
+    best = []  # for each index, the longest increasing run that ends there
+    for i, position in enumerate(positions):
+        best.append(max((best[j] for j in range(i) if positions[j] < position), key=len, default=[]) + [i])
+    kept = set(max(best, key=len, default=[]))
+    return [i for i in range(len(positions)) if i not in kept]
+
+class GameCheck:
+    """Goes through one game's events and collects what looks wrong. Reads only what it is given.
+
+    events are dicts in event_id order; seats maps each player to their seat, or None if not recorded.
+    """
+    def __init__(self, events: list[dict], names: dict[str, str], seats: dict[str, int | None], kingdom: list[dict]):
+        self.events, self.names, self.seats, self.kingdom = events, names, seats, kingdom
+        self.findings = {LIKELY: [], WORTH_CHECKING: [], UNCLEAR: []}
+        self.missing = {}  # player -> turn numbers with nothing recorded
+        self.unsure = {}  # (player, card) -> copies that may not really have left the deck
+        self.traits = {row['name']: row['trait_pile'] for row in kingdom if row['rules_text'] == "Trait"}
+        self.inherited = {event['player_id'] for event in events if event['cause'] == "Inherited"}
+        self.seated = bool(seats) and all(seats.values())
+        first = {}
+        for event in events:
+            # Older rows do not say whose turn it was; take it as the player's own.
+            event['active'] = event['active_player_id'] or event['player_id']
+            event['turn'] = (event['turn_number'], event['active'], event['extra_turn'])
+            first.setdefault(event['turn'][:2], event['event_id'])
+        self.positions, latest = {}, ()
+        for event in events:
+            turn, active, extra = event['turn']
+            seat = self.seats.get(active) if self.seated else None
+            position = self.positions.setdefault(event['turn'], (turn, seat or first[turn, active], extra))
+            event['late'] = position < latest  # added after a later turn was recorded, so its place in its turn is unknown
+            latest = max(latest, position)
+        self.turns = sorted(self.positions, key=self.positions.get)
+        self.starting = {}  # turn -> every player's deck when it began
+
+    def who(self, player_id: str) -> str:
+        return f"{self.names.get(player_id, player_id)} ({player_id})"
+
+    def report(self, group: str, text: str, event: dict | None = None, player_id: str | None = None, when: str = "") -> None:
+        if event:
+            whose = self.who(event['active']) if event['active'] != event['player_id'] else event['player_id']
+            text = (f"{describe_turn(event['turn_number'], event['player_id'], whose, event['extra_turn'])}, "
+                    f"{self.who(event['player_id'])}, event_id {event['event_id']} "
+                    f"({event['action_type']} {event['quantity']}x {event['card']}): {text}")
+        elif player_id:
+            text = f"{when}, {self.who(player_id)}: {text}"
+        if text not in self.findings[group]:
+            self.findings[group].append(text)
+
+    # ---- Copies a player could own ----
+
+    def check_ownership(self, starting_deck: dict[str, int]) -> None:
+        """Follows every deck in turn order. Only the first problem with a player's copies of a card is reported."""
+        self.owned = {player_id: dict(starting_deck) for player_id in self.seats}
+        self.had = {player_id: set() for player_id in self.seats}  # cards each player has played, bought or gained
+        self.settled = set()
+        by_turn = {}
+        for event in self.events:
+            if event['card'] and event['player_id'] in self.owned:
+                by_turn.setdefault(event['turn'], []).append(event)
+        for turn in self.turns:
+            self.starting[turn] = {player_id: dict(deck) for player_id, deck in self.owned.items()}
+            events = by_turn.get(turn, [])
+            # Events added later could have happened at any point in the turn, so give them the benefit of the doubt.
+            events.sort(key=lambda event: (0 if event['change'] > 0 else 2) if event['late'] else 1)
+            self.available, self.plays, self.borrowed = {}, {}, set()  # by (player, card), for this turn
+            self.supply_trashers = any(e['action_type'] == "PLAY" and e['card'] in SUPPLY_TRASHING_CARDS for e in events)
+            for place, event in enumerate(events):
+                self.follow(event, events[place + 1:])
+
+    def follow(self, event: dict, rest: list[dict]) -> None:
+        player_id, card, action, quantity = event['player_id'], event['card'], event['action_type'], event['quantity']
+        key, deck, zone = (player_id, card), self.owned[event['player_id']], event['from_zone']
+        self.available.setdefault(key, self.starting[event['turn']][player_id].get(card, 0))
+        have = deck.get(card, 0)
+        if action in ("PLAY", "BUY", "GAIN", "STAY_IN_PLAY"):
+            self.had[player_id].add(card)
+        if action == "PLAY":
+            self.check_play(event, rest)
+        elif action in ("TRASH", "DISCARD", "PASS") and zone not in ("SUPPLY", "NON_SUPPLY", "TRASH"):
+            maybe_supply = action == "TRASH" and zone is None and (
+                self.supply_trashers or event['cause'] in SUPPLY_TRASHING_CARDS)
+            if quantity > have:
+                if maybe_supply:
+                    self.shortage(event, have, rest, UNCLEAR, "It may have been trashed straight from the Supply, but "
+                                                              "from_zone was not recorded.")
+                else:
+                    # The same copy can be discarded, drawn and discarded again within one turn.
+                    self.shortage(event, have, rest, WORTH_CHECKING if action == "DISCARD" and have else LIKELY)
+            if maybe_supply:
+                self.unsure[key] = self.unsure.get(key, 0) + quantity
+        if event['change'] > 0:
+            self.available[key] += event['change']
+        elif zone in (None, "IN_PLAY") and action in ("TOPDECK", "RETURN", "DISCARD", "SET_ASIDE"):
+            self.available[key] += quantity  # it may have left play, been drawn and been played again
+        deck[card] = max(0, have + event['change'])
+
+    def check_play(self, event: dict, rest: list[dict]) -> None:
+        player_id, card, zone, cause = event['player_id'], event['card'], event['from_zone'], event['cause']
+        key = (player_id, card)
+        if zone in ("SUPPLY", "NON_SUPPLY", "TRASH") or cause in BORROWING_CARDS:
+            self.borrowed.add(key)
+            return
+        if key in self.borrowed and zone in (None, "IN_PLAY"):
+            return
+        available = self.available[key]
+        if not available:
+            set_aside = any(row['name'] == card and row['role'] == "RIVERBOAT" for row in self.kingdom)
+            if zone in (None, "IN_PLAY", "SET_ASIDE") and (set_aside or self.had[player_id].intersection(BORROWING_CARDS)):
+                self.shortage(event, 0, rest, UNCLEAR, "Another card may have played it without them owning it, but no "
+                                                       "cause was recorded.")
+            else:
+                self.shortage(event, 0, rest, LIKELY)
+            return
+        replayed = cause in REPLAYING_CARDS
+        if zone == "IN_PLAY" or (replayed and zone is None):
+            return
+        certain, blank = self.plays.get(key, (0, 0))
+        if zone is None or (replayed and event['quantity'] > 1):
+            blank += event['quantity']
+        else:
+            certain += event['quantity']
+        self.plays[key] = (certain, blank)
+        if certain > available:
+            self.shortage(event, available, rest, LIKELY, f"That makes {certain} different copies played this turn.")
+        elif certain + blank > available:
+            if self.had[player_id].intersection(REPLAYING_CARDS):
+                self.report(UNCLEAR, f"{self.names.get(player_id, player_id)} could own at most {available}, so this may be a "
+                                     f"card played again, but no cause was recorded.", event)
+                self.plays[key] = (0, 0)
+            else:
+                self.shortage(event, available, rest, WORTH_CHECKING, f"That makes {certain + blank} plays this turn.")
+
+    def shortage(self, event: dict, have: int, rest: list[dict], group: str, why: str = "") -> None:
+        player_id, card = key = (event['player_id'], event['card'])
+        if key in self.settled or card in OTHER_STARTING_CARDS:
+            return
+        self.settled.add(key)
+        later = {e['action_type'] for e in rest if e['change'] > 0 and (e['player_id'], e['card']) == key}
+        if group != UNCLEAR:
+            if self.unsure.get(key, 0) and event['quantity'] <= have + self.unsure[key]:
+                group, why = UNCLEAR, "An earlier TRASH may have been straight from the Supply, but from_zone was not recorded."
+            elif self.maybe_inherited(player_id, card):
+                group, why = UNCLEAR, "Inherited may have put it in their starting deck, but that was not recorded."
+            elif later - {"BUY"}:
+                group, why = UNCLEAR, "They gained one this turn, but it was recorded after this, so the order is not clear."
+            elif later:
+                group, why = WORTH_CHECKING, "They bought one this turn, but it was recorded after this."
+            elif any(turn <= event['turn_number'] for turn in self.missing.get(player_id, ())):
+                group, why = UNCLEAR, "Some of their earlier turns are not in the log, so they may have gained it then."
+        if group != UNCLEAR:
+            why = f"{why} Either this is wrong or a gain is missing.".strip()
+        self.report(group, f"{self.names.get(player_id, player_id)} could own {'at most ' if have else ''}{have or 'none'} "
+                           f"by then. {why}", event)
+
+    def maybe_inherited(self, player_id: str, card: str) -> bool:
+        return ("Inherited" in self.traits and player_id not in self.inherited
+                and self.traits["Inherited"] in (None, card))
+
+    # ---- Piles and the Kingdom ----
+
+    def in_play_order(self) -> list[dict]:
+        return sorted((event for event in self.events if event['card']),
+                      key=lambda event: (self.positions[event['turn']], event['event_id']))
+
+    def check_piles(self) -> None:
+        piles = {row['name'] for row in self.kingdom}
+        taken, blank, trashed, reported = {}, {}, {}, set()
+        for event in self.in_play_order():
+            card, action, zone, quantity = event['card'], event['action_type'], event['from_zone'], event['quantity']
+            if action == "RETURN":
+                taken[card] = taken.get(card, 0) - quantity
+            if action == "TRASH":
+                trashed[card] = trashed.get(card, 0) + quantity
+            loot = event['kind'] == "Loot"
+            from_pile = (action == "BUY" or (action == "TRASH" and zone == "SUPPLY")
+                         or (action == "GAIN" and event['cause'] != "Inherited"
+                             and zone in ((None, "NON_SUPPLY") if loot else (None, "SUPPLY"))))
+            if not from_pile or not (loot or action == "BUY" or card in piles or card in BASIC_CARDS):
+                continue
+            taken[card] = taken.get(card, 0) + quantity
+            if action == "GAIN" and zone is None:
+                blank[card] = blank.get(card, 0) + quantity
+            size = pile_size(event, len(self.seats))
+            if size is None or taken[card] <= size or card in reported:
+                continue
+            reported.add(card)
+            text = f"that makes {taken[card]} {card} taken from a pile of {size}."
+            if taken[card] - size <= min(blank.get(card, 0), trashed.get(card, 0)):
+                self.report(UNCLEAR, f"{text} Some may have been gained from the trash, but from_zone was not recorded.", event)
+            else:
+                # The number of Treasures depends on how many sets are used.
+                self.report(WORTH_CHECKING if card in ("Copper", "Silver", "Gold") else LIKELY,
+                            f"{text} One of the gains may be recorded twice.", event)
+
+    def check_kingdom(self) -> None:
+        piles = {row['name'] for row in self.kingdom if row['role'] != "RIVERBOAT"}
+        landscapes = {row['name'] for row in self.kingdom if row['rules_text'] in LANDSCAPES}
+        first = {}
+        for event in self.in_play_order():
+            if (event['action_type'] == "BUY" or (event['action_type'] == "GAIN" and event['from_zone'] in (None, "SUPPLY")
+                                                  and event['cause'] != "Inherited")) \
+                    and event['card'] not in piles and event['card'] not in BASIC_CARDS and event['kind'] not in NEVER_IN_KINGDOM:
+                first.setdefault(event['card'], event)
+        if not first:
+            return
+        original = sum(row['role'] is None and row['name'] not in landscapes for row in self.kingdom)
+        new = sum(row['role'] == "DIVINE_WIND" for row in self.kingdom)
+        problem = ""
+        if original < KINGDOM_SIZE + ("Approaching Army" in landscapes):
+            problem = f"only {original} Kingdom cards are recorded" if original else "the Kingdom is not recorded"
+        elif "Divine Wind" in landscapes and new < KINGDOM_SIZE:
+            problem = f"only {new} of the ten new piles from Divine Wind are recorded"
+        cards = [card for card, event in first.items() if event['kind'] != "Event"]
+        if problem and cards:
+            self.report(UNCLEAR, f"Whether {', '.join(sorted(cards))} {'was' if len(cards) == 1 else 'were'} in the game, "
+                                 f"because {problem}. Add the rest with set_kingdom_cards.")
+        for card, event in first.items():
+            if event['kind'] == "Event":
+                self.report(WORTH_CHECKING, f"the Event {card} is not recorded for this game. Add it with set_kingdom_cards "
+                                            "if it was there.", event)
+            elif not problem:
+                certain = event['action_type'] == "BUY" or event['from_zone'] == "SUPPLY"
+                self.report(LIKELY if certain else WORTH_CHECKING,
+                            f"{card} is not in the recorded Kingdom. Either the card or the Kingdom is wrong.", event)
+
+    # ---- Turns ----
+
+    def find_missing_turns(self, cur, game_id: str) -> None:
+        """Needs to run before check_ownership, which uses the missing turns."""
+        if any(event['active_player_id'] is None for event in self.events):
+            self.report(UNCLEAR, "Whether turns are missing or out of order, because some events do not say whose turn it was.")
+            return
+        if not self.seated:
+            self.report(UNCLEAR, "Whether turns are missing or out of order, because the seating order is not recorded.")
+            return
+        for turn in range(1, max(turn for turn, *_ in self.turns) + 1):
+            for player_id in find_empty_turns(cur, game_id, turn):
+                self.missing.setdefault(player_id, []).append(turn)
+        for turn in sorted({event['turn_number'] for event in self.events if event['extra_turn'] == 0
+                            and (event['card'], event['action_type']) in (("Journey", "BUY"), ("Outpost", "PLAY"))}):
+            for player_id in find_empty_extra_turns(cur, game_id, turn):
+                self.report(UNCLEAR, "nothing is recorded for the extra turn from Journey or Outpost. They may have had no "
+                                     "cards in hand.", player_id=player_id, when=f"Turn {turn}")
+
+    def check_turns(self) -> None:
+        """Needs to run after check_ownership, which works out how many cards each player had."""
+        for player_id, turns in self.missing.items():
+            explained = [turn for turn in turns if self.hand_may_be_empty(player_id, turn)]
+            for group, some in ((UNCLEAR, explained), (WORTH_CHECKING, [turn for turn in turns if turn not in explained])):
+                if some:
+                    after = next((e['event_id'] for e in self.in_play_order()
+                                  if self.positions[e['turn']] > (some[0], self.seats[player_id], 0)), None)
+                    self.report(group, "nothing is recorded for " + ("this turn" if len(some) == 1 else "these turns")
+                                + ". Either it was not logged or they had no cards in hand."
+                                + (f" Play went on with event_id {after}." if after else ""),
+                                player_id=player_id, when=f"Turn{'s' if len(some) > 1 else ''} {', '.join(map(str, some))}")
+        if not self.seated or any(event['active_player_id'] is None for event in self.events):
+            return
+        first = {}
+        for event in self.events:
+            first.setdefault(event['turn'], event)
+        order = list(first)
+        wrong = {}
+        positions = [self.positions[turn] for turn in order]
+        for i in turns_out_of_order(positions):
+            before = [j for j in range(i) if positions[j] > positions[i]]
+            j = before[-1] if before else next(j for j in range(i + 1, len(order)) if positions[j] < positions[i])
+            wrong.setdefault(order[i][1], []).append((order[i], order[j], "after" if before else "before"))
+        for player_id, turns in wrong.items():
+            (number, _, extra), (other, other_player, other_extra), side = turns[0]
+            more = (f" The same goes for {', '.join(describe_turn(t[0], player_id, None, t[2]) for t, *_ in turns[1:])}."
+                    if turns[1:] else "")
+            self.report(WORTH_CHECKING, f"this turn, from event_id {first[turns[0][0]]['event_id']}, was recorded "
+                        f"{side} {describe_turn(other, other_player, None, other_extra)} of "
+                        f"{self.who(other_player)}, which does not fit the seating order. If it was only entered later, nothing is "
+                        f"wrong; otherwise the turn number, player or active player is.{more}",
+                        player_id=player_id, when=describe_turn(number, player_id, None, extra))
+
+    def hand_may_be_empty(self, player_id: str, turn: int) -> bool:
+        """Whether a small deck or other players' cards could have left this player without a hand."""
+        position = (turn, self.seats[player_id], 0)
+        before = [t for t in self.turns if self.positions[t] < position]
+        after = [t for t in self.turns if self.positions[t] > position]
+        deck = self.starting[after[0]][player_id] if after else self.owned[player_id]
+        return sum(deck.values()) <= 5 or any(
+            e['player_id'] == player_id and e['active'] != player_id and e['turn'] in before
+            and self.positions[e['turn']] > (turn - 1, self.seats[player_id], 0)
+            and e['action_type'] in ("DISCARD", "TRASH", "TOPDECK", "SET_ASIDE", "PASS") for e in self.events)
+
+    # ---- Cards in play ----
+
+    def check_in_play(self, cur, game_id: str, hands: dict[tuple, dict[str, int]]) -> None:
+        """hands has the recorded starting hands by turn."""
+        if not self.seated:
+            if any(event['action_type'] == "STAY_IN_PLAY" for event in self.events):
+                self.report(UNCLEAR, "Which cards were still in play, because the seating order is not recorded.")
+            return
+        journeys = {e['turn'] for e in self.events if (e['card'], e['action_type']) == ("Journey", "BUY")}
+        reported = set()
+
+        def report(group, text, stay):
+            if (stay['player_id'], stay['card']) not in reported:
+                reported.add((stay['player_id'], stay['card']))
+                self.report(group, text, stay)
+        for event in self.events:
+            if event['action_type'] == "STAY_IN_PLAY" and event['card'] in BASIC_CARDS and event['turn'] not in journeys:
+                report(LIKELY, f"{event['card']} is always discarded in Clean-up, but this keeps it in play.", event)
+        for turn in self.turns:
+            number, player_id, extra = turn
+            position = self.positions[turn]
+            earlier = [t for t in self.turns if t[1] == player_id and self.positions[t] < position]
+            since = self.positions[earlier[-1]] if earlier else (0,)
+            recent = [e for e in self.events if e['player_id'] == player_id and e['card']
+                      and since <= self.positions[e['turn']] < position]
+            stays = {e['card']: e for e in recent if e['action_type'] == "STAY_IN_PLAY"}
+            if not stays or player_id not in self.seats:
+                continue
+            shown = count_cards_left_in_play(cur, game_id, player_id, number, extra)
+            deck, hand = self.starting[turn][player_id], hands.get(turn, {})
+            here = describe_turn(number, player_id, None, extra)
+            for card, count in shown.items():
+                stay = stays.get(card)
+                # Only where it is certain how many copies they owned.
+                if (stay is None or (player_id, card) in {*self.settled, *self.unsure} or self.maybe_inherited(player_id, card)
+                        or any(missing <= number for missing in self.missing.get(player_id, ()))):
+                    continue
+                owned = deck.get(card, 0)
+                if count > owned:
+                    lost = [e for e in recent if e['card'] == card and e['change'] < 0 and e['event_id'] > stay['event_id']]
+                    if any(e['from_zone'] is None for e in lost):
+                        report(UNCLEAR, f"{count} still shown in play on {here}, but event_id {lost[-1]['event_id']} may have "
+                                        "taken it from play. Its from_zone was not recorded.", stay)
+                    else:
+                        report(WORTH_CHECKING, f"{count} still shown in play on {here}, but they owned {owned or 'none'} by "
+                                               "then.", stay)
+                elif count + hand.get(card, 0) > owned >= hand.get(card, 0):
+                    report(WORTH_CHECKING, f"{count} still shown in play on {here}, but {hand[card]} more "
+                                           f"{'was' if hand[card] == 1 else 'were'} in that turn's starting hand and they owned "
+                                           f"only {owned}.", stay)
+            if shown and all(card in STAYS_WITH_ANOTHER_CARD for card in shown) and earlier and earlier[-1] not in journeys:
+                stay = stays.get(next(iter(shown)))
+                if stay and set(stays) <= set(STAYS_WITH_ANOTHER_CARD):
+                    report(WORTH_CHECKING, "it stays in play only with a Duration it played, but no other card is recorded as "
+                                           "staying in play.", stay)
+                elif stay:
+                    report(UNCLEAR, f"it is still shown in play on {here} without any card it could have played. It may have "
+                                    "left, but the cause of that card's plays was not recorded.", stay)
+            if turn in journeys:
+                continue  # nothing is discarded in this turn's Clean-up
+            for card in set(shown).intersection(ONE_TURN_DURATIONS):
+                kept = [e for e in self.events if e['turn'] == turn and e['player_id'] == player_id
+                        and (e['card'], e['action_type']) == (card, "STAY_IN_PLAY")]
+                played = sum(e['quantity'] for e in self.events if e['player_id'] == player_id and e['action_type'] == "PLAY"
+                             and e['card'] == card and since < self.positions[e['turn']] <= position)
+                if sum(e['quantity'] for e in kept) > played:
+                    report(WORTH_CHECKING, f"{card} was already in play when {here} began and should have been discarded in "
+                                           "that turn's Clean-up, unless it was played again.", kept[-1])
+
+    # ---- Final results ----
+
+    def check_results(self, scores: dict[str, int], saved: dict[str, dict[str, int]], calculated: dict[str, dict[str, int]],
+                      problems: list[tuple[str, int | None, str]]) -> None:
+        """Decks are keyed by card name. problems comes from find_score_problems."""
+        recorded = {event['player_id'] for event in self.events}
+        for player_id, deck in sorted(saved.items()):
+            if player_id not in calculated:
+                continue
+            log = calculated[player_id]
+            differences, unclear = [], []
+            for card in sorted({*deck, *log}):
+                more = deck.get(card, 0) - log.get(card, 0)
+                if not more:
+                    continue
+                actions = ("BUY", "GAIN", "RECEIVE") if more < 0 else ("TRASH", "RETURN", "PASS")
+                ids = [str(e['event_id']) for e in self.events if e['player_id'] == player_id and e['card'] == card
+                       and e['change'] and e['action_type'] in actions]
+                text = f"{abs(more)} {'more' if more > 0 else 'fewer'} {card}" + (
+                    f" (see event_id {', '.join(ids)})" if ids else "")
+                excused = (0 < more <= self.unsure.get((player_id, card), 0) or card in OTHER_STARTING_CARDS
+                           or self.maybe_inherited(player_id, card) or ("Inherited" in self.traits and card in STARTING_DECK
+                                                                        and player_id not in self.inherited))
+                (unclear if excused else differences).append(text)
+            if player_id not in recorded:
+                if differences:
+                    self.report(UNCLEAR, "nothing is recorded for them, so the final deck was not compared.",
+                                player_id=player_id, when="Final deck")
+                continue
+            if differences:
+                gaps = " Some of their turns are not in the log, which may explain it." if player_id in self.missing else ""
+                self.report(WORTH_CHECKING if gaps else LIKELY, "compared with the log, the saved final deck has "
+                            f"{'; '.join(differences)}.{gaps}", player_id=player_id, when="Final deck")
+            if unclear:
+                self.report(UNCLEAR, f"compared with the log, the saved final deck has {'; '.join(unclear)}. Details left out "
+                                     "of the log may explain it.", player_id=player_id, when="Final deck")
+        for player_id, expected, text in problems:
+            tokens = [e for e in self.events if e['player_id'] == player_id and e['action_type'] == "VP_TOKEN"]
+            used = self.had.get(player_id, set()).intersection(TOKEN_CARDS)
+            group, note = LIKELY, ""
+            if expected is None:
+                group = UNCLEAR
+            elif player_id not in saved and "Inherited" in self.traits and player_id not in self.inherited:
+                group, note = UNCLEAR, " The card they started with because of Inherited was not recorded."
+            elif player_id not in recorded and player_id not in saved:
+                group, note = UNCLEAR, " Nothing is recorded for them."
+            elif used and not tokens and scores[player_id] > expected:
+                group, note = UNCLEAR, f" They had {', '.join(sorted(used))}, but no victory tokens were recorded."
+            elif player_id in self.missing and player_id not in saved:
+                group, note = WORTH_CHECKING, " Some of their turns are not in the log, which may explain it."
+            self.report(group, f"{text}.{note}", player_id=player_id, when="Final score")
+
+    def summary(self, game_id: str) -> str:
+        likely, worth = len(self.findings[LIKELY]), len(self.findings[WORTH_CHECKING])
+        if likely or worth:
+            lines = [f"Checked {len(self.events)} events in {game_id}: {likely} likely mistake{'s' if likely != 1 else ''}, "
+                     f"{worth} worth checking."]
+        else:
+            lines = [f"Nothing wrong was found in {game_id} ({len(self.events)} events checked)."]
+        for group, found in self.findings.items():
+            if found:
+                lines += [f"\n{group}{' (not counted as mistakes)' if group == UNCLEAR else ''}:",
+                          *(f"  - {text}" for text in found)]
+        return "\n".join(lines)
+
+
+@mcp.tool()
+def check_game(game_id: str) -> str:
+    """Looks for signs that a game was recorded wrongly. Changes nothing. Use it after a game is recorded.
+
+    Reports a player playing, trashing, discarding or passing more copies of a card than they could own by then,
+    more copies gained than a pile holds, turns missing or out of seating order, cards still shown in play that should
+    have left, cards bought or gained that are not in the recorded Kingdom, and saved scores or decks that do
+    not match the log.
+
+    Results are grouped as Likely mistake and Worth checking, with the turn, player and event_id. The third group lists
+    what the log cannot tell, mostly because details were left blank: these are not mistakes, so do not present them
+    as such. Go through the findings with the user before changing anything. Then fix wrong events with
+    remove_game_event and its event_id, and record missing ones. Only the first problem with a player's copies of a
+    card is reported, so run this again after fixing. Finding nothing does not prove that everything is right.
+    """
+    def analyze(cur, _):
+        cur.execute("SELECT winning_score FROM games WHERE game_id = %s;", (game_id,))
+        game = cur.fetchone()
+        if not game:
+            return f"Game {game_id} was not found."
+        cur.execute("""
+            SELECT gp.player_id, p.first_name, gp.seat_order, gp.score FROM gameplayers gp
+            JOIN players p ON p.player_id = gp.player_id WHERE gp.game_id = %s ORDER BY gp.seat_order, gp.player_id;
+        """, (game_id,))
+        roster = cur.fetchall()
+        cur.execute("""
+            SELECT c.name, c.rules_text, k.role, pile.name AS trait_pile FROM gamekingdomcards k
+            JOIN cards c ON c.card_id = k.card_id LEFT JOIN cards pile ON pile.card_id = k.trait_pile_card_id
+            WHERE k.game_id = %s;
+        """, (game_id,))
+        kingdom = cur.fetchall()
+        cur.execute(f"""
+            SELECT e.event_id, e.player_id, e.active_player_id, e.turn_number, e.extra_turn, e.action_type, e.quantity,
+                   e.from_zone, c.name AS card, c.rules_text AS kind, c.is_action, c.is_treasure, c.is_victory,
+                   cause.name AS cause, COALESCE(deck.change, 0) AS change
+            FROM gameevents e LEFT JOIN cards c ON c.card_id = e.card_id
+            LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
+            LEFT JOIN ({DECK_CHANGES_SQL}) deck ON deck.event_id = e.event_id
+            WHERE e.game_id = %(game)s ORDER BY e.event_id;
+        """, {'game': game_id})
+        events = [dict(row) for row in cur.fetchall()]
+        if not events:
+            return f"No events are recorded for {game_id}, so there is nothing to check."
+        cur.execute("""
+            SELECT h.turn_number, h.player_id, h.extra_turn, c.name, h.quantity FROM turnstartinghands h
+            JOIN cards c ON c.card_id = h.card_id WHERE h.game_id = %s;
+        """, (game_id,))
+        hands = {}
+        for turn, player_id, extra, name, quantity in cur.fetchall():
+            hand = hands.setdefault((turn, player_id, extra), {})
+            hand[name] = hand.get(name, 0) + quantity
+
+        check = GameCheck(events, {row['player_id']: row['first_name'] for row in roster},
+                          {row['player_id']: row['seat_order'] for row in roster}, kingdom)
+        check.find_missing_turns(cur, game_id)
+        check.check_ownership(STARTING_DECK)
+        check.check_piles()
+        check.check_turns()
+        check.check_in_play(cur, game_id, hands)
+        check.check_kingdom()
+        if game['winning_score'] is None:
+            return f"{check.summary(game_id)}\n\nThe game has no final results yet, so scores and decks were not checked."
+
+        players = {row['player_id'] for row in roster}
+        cur.execute("SELECT player_id, card_id, count FROM finaldeckcomposition WHERE game_id = %s;", (game_id,))
+        saved = {}
+        for player_id, card_id, quantity in cur.fetchall():
+            saved.setdefault(player_id, {})[card_id] = quantity
+        calculated = calculate_final_decks(cur, game_id, players)
+        cur.execute("SELECT card_id, name FROM cards WHERE card_id = ANY(%s);",
+                    (list({card_id for decks in (saved, calculated) for deck in decks.values() for card_id in deck}),))
+        card_names = dict(cur.fetchall())
+
+        def by_name(decks):
+            named = {player_id: {} for player_id in decks}
+            for player_id, deck in decks.items():
+                for card_id, quantity in deck.items():
+                    name = card_names.get(card_id, card_id)
+                    named[player_id][name] = named[player_id].get(name, 0) + quantity
+            return named
+        scores = {row['player_id']: row['score'] for row in roster if row['score'] is not None}
+        problems = find_score_problems(cur, game_id, scores, {p: deck for p, deck in saved.items() if p in scores},
+                                       {p: deck for p, deck in calculated.items() if p in scores and p not in saved})
+        check.check_results(scores, by_name(saved), by_name(calculated), problems)
+        return check.summary(game_id)
+    return run_analysis(None, analyze)
 
 
 @mcp.tool()

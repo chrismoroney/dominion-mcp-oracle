@@ -960,6 +960,165 @@ class DatabaseTests(unittest.TestCase):
     def test_every_prophecy_has_recording_advice(self):
         self.assertEqual(len(oracle.PROPHECY_RECORDING), 15)
 
+    def ten_piles(self, *cards, **landscapes):
+        """Records these Kingdom cards, filled up to ten, plus Events, Traits and so on by name."""
+        known = {row[0] for row in self.run_sql('SELECT name FROM cards')}
+        self.add_cards(*(card for card in cards if card not in known), *(f'Filler {n}' for n in range(10 - len(cards))))
+        for name, kind in landscapes.items():
+            self.add_cards(name, rules_text=kind)
+        self.assertIn('Successfully', call('set_kingdom_cards', 'G-1', [
+            *cards, *(f'Filler {n}' for n in range(10 - len(cards))), *landscapes], replace=True))
+
+    def turn(self, player, number, *events, **kwargs):
+        """Records (action, card, quantity, from_zone, cause, to_zone) events, of which the last four are optional."""
+        fields = ('action_type', 'card_identifier', 'quantity', 'from_zone', 'cause', 'to_zone')
+        batch = [oracle.RecordedEvent(**{'quantity': 1, **dict(zip(fields, event))}) for event in events]
+        self.assertIn('Recorded', call('log_ordered_events', 'G-1', player, number, batch, **kwargs))
+
+    def assert_no_findings(self):
+        before = self.run_sql('SELECT * FROM gameevents ORDER BY event_id')
+        result = call('check_game', 'G-1')
+        self.assertIn('Nothing wrong was found', result)
+        for heading in (oracle.LIKELY, oracle.WORTH_CHECKING, oracle.UNCLEAR):
+            self.assertNotIn(heading, result)
+        self.assertEqual(self.run_sql('SELECT * FROM gameevents ORDER BY event_id'), before)
+
+    def test_check_game_accepts_durations(self):
+        self.ten_piles('Wharf', 'Blockade', 'Secluded Shrine')
+        self.turn('Alice', 1, ('BUY', 'Wharf'))
+        self.turn('Bob', 1, ('BUY', 'Secluded Shrine'))
+        self.turn('Alice', 2, ('PLAY', 'Wharf', 1, 'HAND'), ('DRAW', 'Copper', 2), ('BUY', 'Blockade'), ('STAY_IN_PLAY', 'Wharf'))
+        self.turn('Bob', 2, ('PLAY', 'Secluded Shrine'), ('STAY_IN_PLAY', 'Secluded Shrine'))
+        call('log_starting_hand', 'G-1', 'Alice', 3, {'Copper': 3, 'Estate': 1, 'Blockade': 1})
+        self.turn('Alice', 3, ('DRAW', 'Copper', 2, 'DECK', 'Wharf'), ('PLAY', 'Blockade'),
+                  ('GAIN', 'Silver', 1, 'SUPPLY', 'Blockade', 'SET_ASIDE'), ('STAY_IN_PLAY', 'Blockade'))
+        self.turn('Bob', 3, ('BUY', 'Silver'), ('GAIN', 'Curse', 1, 'SUPPLY', 'Blockade'), ('TRASH', 'Copper', 2, 'HAND', 'Secluded Shrine'))
+        self.turn('Alice', 4, ('DRAW', 'Silver', 1, 'SET_ASIDE', 'Blockade'), ('PLAY', 'Wharf'), ('STAY_IN_PLAY', 'Wharf'))
+        self.turn('Bob', 4, ('PLAY', 'Secluded Shrine'), ('STAY_IN_PLAY', 'Secluded Shrine'))
+        self.turn('Alice', 5, ('DRAW', 'Copper', 2, 'DECK', 'Wharf'), ('PLAY', 'Silver'))
+        self.turn('Bob', 5, ('STAY_IN_PLAY', 'Secluded Shrine'))  # no Treasure gained yet
+        self.turn('Alice', 6, ('BUY', 'Estate'))
+        self.assert_no_findings()
+        self.finish((4, 2), final_decks={'Alice': {'Copper': 7, 'Estate': 4, 'Silver': 1, 'Wharf': 1, 'Blockade': 1}})
+        self.assert_no_findings()
+
+    def test_check_game_accepts_masquerade(self):
+        self.ten_piles('Masquerade')
+        self.turn('Alice', 1, ('BUY', 'Masquerade'))
+        self.turn('Bob', 1, ('BUY', 'Silver'))
+        self.turn('Alice', 2, ('PLAY', 'Masquerade'), ('DRAW', 'Copper', 2))
+        self.assertIn('Recorded', self.masquerade({'Alice': 'Estate', 'Bob': 'Silver'}, turn=2))
+        self.turn('Alice', 2, ('TRASH', 'Estate', 1, 'HAND', 'Masquerade'), ('PLAY', 'Silver', 1, 'HAND'))
+        self.turn('Bob', 2, ('TRASH', 'Estate', 4, 'HAND'))
+        self.finish((1, 0))
+        self.assert_no_findings()
+
+    def test_check_game_accepts_throne_room(self):
+        self.ten_piles('Throne Room', 'Wharf', 'Smithy', 'Secluded Shrine')
+        throne = 'Throne Room'
+        doubled = lambda card: [('PLAY', throne, 1, 'HAND'), ('PLAY', card, 1, 'HAND', throne), ('PLAY', card, 1, 'IN_PLAY', throne)]
+        for turn, card in enumerate((throne, 'Wharf', 'Secluded Shrine', 'Smithy'), start=1):
+            self.turn('Alice', turn, ('BUY', card))
+            self.turn('Bob', turn, ('BUY', 'Copper'))
+        self.turn('Alice', 5, *doubled('Wharf'), ('STAY_IN_PLAY', 'Wharf'), ('STAY_IN_PLAY', throne))
+        self.turn('Bob', 5, ('BUY', 'Copper'))
+        self.turn('Alice', 6, ('DRAW', 'Copper', 4, 'DECK', 'Wharf'))
+        self.turn('Bob', 6, ('BUY', 'Copper'))
+        self.turn('Alice', 7, *doubled('Secluded Shrine'), ('STAY_IN_PLAY', 'Secluded Shrine'), ('STAY_IN_PLAY', throne))
+        # The Shrine leaves play on Bob's turn, and the Throne Room with it.
+        self.turn('Alice', 7, ('GAIN', 'Silver', 1, 'SUPPLY'), active_player='Bob')
+        self.turn('Alice', 8, *doubled('Smithy'))
+        self.assert_no_findings()
+
+    def test_check_game_accepts_extra_turns(self):
+        self.ten_piles('Outpost', 'Wharf', Journey='Event')
+        self.turn('Alice', 1, ('PLAY', 'Copper', 4), ('BUY', 'Journey'), ('STAY_IN_PLAY', 'Copper', 4))
+        self.turn('Alice', 1, ('PLAY', 'Copper', 2), ('BUY', 'Outpost'), extra_turn=1)
+        self.turn('Bob', 1, ('BUY', 'Silver'))
+        self.turn('Alice', 2, ('BUY', 'Wharf'))
+        self.turn('Bob', 2, ('BUY', 'Silver'))
+        self.turn('Alice', 3, ('PLAY', 'Outpost'), ('STAY_IN_PLAY', 'Outpost'))
+        self.turn('Alice', 3, ('PLAY', 'Wharf'), ('STAY_IN_PLAY', 'Wharf'), extra_turn=1)
+        self.turn('Bob', 3, ('BUY', 'Silver'))
+        self.turn('Alice', 4, ('DRAW', 'Copper', 2, 'DECK', 'Wharf'), ('PLAY', 'Outpost'), ('STAY_IN_PLAY', 'Outpost'))
+        self.turn('Alice', 4, ('BUY', 'Silver'), extra_turn=1)
+        self.turn('Bob', 4, ('BUY', 'Silver'))
+        self.finish((3, 3), (1, 1), None)
+        self.assert_no_findings()
+
+    def test_check_game_accepts_traits(self):
+        self.ten_piles('Smithy', 'Market', 'Wharf', Inherited='Trait', Reckless='Trait', Hasty='Trait', Looting='Event')
+        self.add_cards('Sword', rules_text='Loot')
+        self.assertIn('Successfully', call('set_kingdom_cards', 'G-1', [], trait_piles={
+            'Inherited': 'Smithy', 'Reckless': 'Market', 'Hasty': 'Wharf'}))
+        inherit = lambda card: (('GAIN', 'Smithy', 1, 'SUPPLY', 'Inherited'), ('RETURN', card, 1, None, 'Inherited'))
+        self.turn('Alice', 1, *inherit('Estate'), ('PLAY', 'Smithy'), ('BUY', 'Market'))
+        self.turn('Bob', 1, *inherit('Copper'), ('BUY', 'Wharf', 1, None, None, 'SET_ASIDE'))
+        self.turn('Alice', 2, ('PLAY', 'Market'), ('BUY', 'Looting'), ('GAIN', 'Sword', 1, 'NON_SUPPLY', 'Looting'),
+                  ('RETURN', 'Market', 1, 'IN_PLAY', 'Reckless'))
+        self.turn('Bob', 2, ('PLAY', 'Wharf', 1, 'SET_ASIDE', 'Hasty'), ('STAY_IN_PLAY', 'Wharf'))
+        self.turn('Alice', 3, ('PLAY', 'Sword'))
+        self.turn('Bob', 3, ('DRAW', 'Copper', 2, 'DECK', 'Wharf'))
+        self.finish((2, 3), (2, 1), 'Bob', final_decks={'Alice': {'Copper': 7, 'Estate': 2, 'Smithy': 1, 'Sword': 1},
+                                                        'Bob': {'Copper': 6, 'Estate': 3, 'Smithy': 1, 'Wharf': 1}})
+        self.assert_no_findings()
+
+    def test_check_game_accepts_divine_wind(self):
+        new = [f'New {n}' for n in range(10)]
+        self.add_cards(*new)
+        self.rising_sun_kingdom('Divine Wind')
+        for player in ('Alice', 'Bob'):
+            self.turn(player, 1, ('BUY', 'Poet'))
+        for player, number in (('Alice', 2), ('Bob', 2), ('Alice', 3), ('Bob', 3)):
+            self.turn(player, number, ('PLAY', 'Poet'), ('BUY', 'Card 0'))
+        self.turn('Alice', 4, ('PLAY', 'Poet'))
+        self.assertIn('Successfully', call('set_kingdom_cards', 'G-1', new, divine_wind=True))
+        self.turn('Alice', 4, ('BUY', 'New 0'))
+        self.turn('Bob', 4, ('PLAY', 'Card 0'), ('BUY', 'New 1'))
+        self.turn('Alice', 5, ('PLAY', 'New 0'))
+        self.assert_no_findings()
+
+    def test_check_game_finds_mistakes_that_can_then_be_removed(self):
+        self.ten_piles('Smithy', 'Wharf')
+        self.add_cards('Chapel')
+        self.turn('Alice', 1, ('PLAY', 'Smithy'), ('BUY', 'Wharf'))
+        self.turn('Bob', 1, ('BUY', 'Smithy'))
+        self.turn('Alice', 2, ('PLAY', 'Wharf'), ('STAY_IN_PLAY', 'Wharf'))
+        self.turn('Bob', 2, ('BUY', 'Chapel'))
+        self.turn('Alice', 3, ('STAY_IN_PLAY', 'Wharf'))
+        self.turn('Alice', 4, ('BUY', 'Smithy', 10))
+        self.finish((3, 5), (2, 1), 'Bob', final_decks={'Bob': {'Copper': 7, 'Estate': 3, 'Smithy': 1}})
+        result = call('check_game', 'G-1')
+        self.assertIn('4 likely mistakes, 3 worth checking', result)
+        likely, worth = result.split(oracle.WORTH_CHECKING + ':')
+        for text in ('Turn 1, Alice (P001), event_id 1 (PLAY 1x Smithy): Alice could own none by then',
+                     'Turn 4, Alice (P001), event_id 8 (BUY 10x Smithy): that makes 11 Smithy taken from a pile of 10',
+                     'Turn 2, Bob (P002), event_id 6 (BUY 1x Chapel): Chapel is not in the recorded Kingdom',
+                     'Final score, Bob (P002): reported 5 VP, but the saved final deck gives 3'):
+            self.assertIn(text, likely)
+        self.assertIn('Turn 3, Bob (P002): nothing is recorded for this turn', worth)
+        self.assertIn('Turn 3, Alice (P001), event_id 7 (STAY_IN_PLAY 1x Wharf): Wharf was already in play', worth)
+        self.assertIn('the saved final deck has 1 fewer Chapel (see event_id 6). Some of their turns are not in the log', worth)
+        for player, turn, action, card, quantity, event_id in (('Alice', 1, 'PLAY', 'Smithy', 1, 1), ('Bob', 2, 'BUY', 'Chapel', 1, 6),
+                                                               ('Alice', 3, 'STAY_IN_PLAY', 'Wharf', 1, 7), ('Alice', 4, 'BUY', 'Smithy', 10, 8)):
+            self.assertIn('Removed one', call('remove_game_event', 'G-1', player, turn, action, card, quantity, event_id=event_id))
+        self.turn('Bob', 2, ('BUY', 'Copper'), correction=True)
+        self.finish((3, 3), (1, 1), None, final_decks={'Bob': {'Copper': 8, 'Estate': 3, 'Smithy': 1}}, turns_taken={'Alice': 2, 'Bob': 2})
+        self.assert_no_findings()
+
+    def test_check_game_says_what_the_log_cannot_tell(self):
+        self.ten_piles('Throne Room', 'Smithy', Journey='Event')
+        self.turn('Alice', 1, ('BUY', 'Throne Room'), ('BUY', 'Journey'))
+        self.turn('Bob', 1, ('BUY', 'Silver'))
+        self.turn('Alice', 2, ('BUY', 'Smithy'))
+        self.turn('Bob', 2, ('BUY', 'Silver'))
+        self.turn('Alice', 3, ('PLAY', 'Throne Room'), ('PLAY', 'Smithy'), ('PLAY', 'Smithy'))
+        result = call('check_game', 'G-1')
+        self.assertIn('Nothing wrong was found', result)
+        self.assertIn('Turn 1, Alice (P001): nothing is recorded for the extra turn from Journey or Outpost', result)
+        self.assertIn('may be a card played again, but no cause was recorded', result)
+        self.assertIn('not found', call('check_game', 'G-9'))
+
     def test_database_rejects_broken_rows(self):
         for row in (('G-1', 'P001', 1, 'PLAY', 'NOPE'), ('G-1', 'P001', 0, 'PLAY', 'B027'),
                     ('G-1', 'P001', 1, 'play', 'B027'), ('G-1', None, 1, 'PLAY', 'B027')):
