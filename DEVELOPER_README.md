@@ -187,7 +187,8 @@ played, if that play was recorded with its cause. Effects on a later turn are no
 turn, with the Duration as the cause.
 
 Cards on a mat or set aside are recorded as `SET_ASIDE`, with the cause (Island, Native
-Village, Haven, Blockade). They still belong to the player, so calculated decks keep them.
+Village, Haven). They still belong to the player, so calculated decks keep them. Blockade gains its
+card, so that is one `GAIN` with `to_zone` `SET_ASIDE`; a `SET_ASIDE` because of Blockade is refused.
 When they return to the hand, record `DRAW` from `SET_ASIDE`.
 
 `get_card_effects` credits cards that only affect their owner (Moat, Monkey, Pirate and the
@@ -310,7 +311,7 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
   the row predates the migration.
 - **Extra turns:** keep the same `turn_number` and set `extra_turn=1` (2 for a second one).
   If Journey or Outpost gave an extra turn but nothing was recorded for it, the player probably had
-  no cards in hand. `get_turn_log` then says so, and treats everything they had in play as gone.
+  no cards in hand. `get_turn_log` then says so. Everything they had in play is treated as gone, also if only a starting hand was recorded.
 - **Seat order:** `start_smart_game` saves the order of `player_names`; list who goes
   first first.
 - **Ties:** on equal scores, fewer turns places higher (extra turns do not count), and

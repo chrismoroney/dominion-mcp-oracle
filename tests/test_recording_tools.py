@@ -54,6 +54,18 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(self.cur.execute.call_args_list[-2].args[1][-1], 13)
         self.assertEqual(self.cur.execute.call_args.args[1], (13,))
 
+    def test_card_set_aside_by_blockade_must_be_a_gain(self):
+        """Blockade gains the card, so recording only SET_ASIDE would leave it out of calculated decks."""
+        self.cur.fetchall.return_value = [('Blockade', 'Blockade'), ('Haven', 'Haven'), ('Island', 'Island')]
+        batch = [oracle.RecordedEvent(action_type=action, card_identifier=card, quantity=1, cause=cause)
+                 for action, card, cause in (('PLAY', 'Blockade', None), ('SET_ASIDE', 'Island', 'Blockade'))]
+        for result in (call('log_game_event', 'G-520', 'Dad', 3, 'SET_ASIDE', 'Island', 1, from_zone='SUPPLY', cause='Blockade'),
+                       call('log_ordered_events', 'G-520', 'Dad', 3, batch)):
+            self.assertIn('GAIN with to_zone SET_ASIDE', result)
+        self.conn.commit.assert_not_called()
+        for action, cause, to_zone in (('GAIN', 'Blockade', 'SET_ASIDE'), ('SET_ASIDE', 'Haven', None)):
+            self.assertIn('Successfully', call('log_game_event', 'G-520', 'Dad', 3, action, 'Island', 1, cause=cause, to_zone=to_zone))
+
     def finish(self, scores=None, ranks=None):
         self.cur.fetchone.return_value = ('G-520',)
         self.cur.fetchall.side_effect = lambda: ([('Dad',), ('Chris',)]
