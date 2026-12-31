@@ -94,6 +94,42 @@ class DatabaseTests(unittest.TestCase):
             ('PLAY', 'P021', 1), ('PLAY', 'B029', 2), ('BUY', 'P022', 1), ('CLEANUP', 'B027', 1), ('CLEANUP', 'B030', 1)])
         self.assertEqual(self.run_sql('SELECT SUM(quantity) FROM turnstartinghands'), [(5,)])
 
+    def test_charlatan_makes_curses_treasures_in_a_complete_turn(self):
+        self.add_cards('Charlatan')
+        hand = {'Copper': 1, 'Curse': 2, 'Estate': 2}
+        def turn(number, played, buys):
+            result = call('log_complete_turn', 'G-1', 'Alice', number, hand, played, buys)
+            self.assertIn('Successfully', result)
+            return 'WARNING' in result, [event[4:] for event in self.events() if event[2] == number]
+        # Without Charlatan, a Curse is worth nothing.
+        self.assertEqual(turn(1, {}, {'Silver': 1}), (True, [
+            ('PLAY', 'B027', 1), ('BUY', 'B028', 1), ('CLEANUP', 'B033', 2), ('CLEANUP', 'B030', 2)]))
+        call('set_kingdom_cards', 'G-1', ['Charlatan'])
+        self.assertEqual(turn(2, {}, {'Silver': 1}), (True, [
+            ('PLAY', 'B027', 1), ('PLAY', 'B033', 2), ('BUY', 'B028', 1), ('CLEANUP', 'B030', 2)]))
+        # A Curse that was named is a named Treasure, so nothing is guessed.
+        self.assertEqual(turn(3, {'Curse': 2}, {'Estate': 1}), (False, [
+            ('PLAY', 'B033', 2), ('BUY', 'B030', 1), ('CLEANUP', 'B027', 1), ('CLEANUP', 'B030', 2)]))
+        self.assertEqual(turn(4, {'Curse': 0}, {}), (False, [
+            ('CLEANUP', 'B027', 1), ('CLEANUP', 'B033', 2), ('CLEANUP', 'B030', 2)]))
+
+    def test_complete_turn_says_when_a_repeated_card_hides_a_leftover_copy(self):
+        def turn(number, hand, played, draws):
+            result = call('log_complete_turn', 'G-1', 'Alice', number, hand, played, {}, draws)
+            self.assertIn('Successfully', result)
+            return result
+        court = {"King's Court": 1, 'Smithy': 1}
+        # Three plays can be one Smithy, with the drawn one left over, so the user has to say.
+        result = turn(1, court, {"King's Court": 1, 'Smithy': 3}, ['Smithy', 'Estate'])
+        self.assertIn('NOTE: Smithy may have been left in hand without a CLEANUP', result)
+        self.assertIn('NOTE', turn(2, {'Throne Room': 1, 'Smithy': 2}, {'Throne Room': 1, 'Smithy': 2}, []))
+        # Certain: no second copy, too few or too many plays for one to be left, or nothing that repeats cards.
+        self.assertNotIn('NOTE', turn(3, court, {"King's Court": 1, 'Smithy': 3}, ['Estate']))
+        self.assertNotIn('NOTE', turn(4, court, {"King's Court": 1, 'Smithy': 4}, ['Smithy']))
+        self.assertNotIn('NOTE', turn(5, court, {"King's Court": 1, 'Smithy': 2}, ['Smithy']))
+        self.assertNotIn('NOTE', turn(6, {'Smithy': 2}, {'Smithy': 2}, []))
+        self.assertNotIn('NOTE', turn(7, {'Throne Room': 2}, {'Throne Room': 2}, []))
+
     def test_event_on_another_players_extra_turn(self):
         self.assertIn('Successfully', self.event('Bob', 'gain', 'Curses', active_player='Alice', extra_turn=1))
         self.assertEqual(self.events(), [('P002', 'P001', 1, 1, 'GAIN', 'B033', 1)])
@@ -595,6 +631,21 @@ class DatabaseTests(unittest.TestCase):
         self.assertNotIn('Smithy', result)
         self.assertIn('Smithy:', call('get_card_effects', 'Alice'))
         self.assertIn('No events', call('get_card_effects', 'Bob'))
+
+    def test_victory_tokens_count_for_the_card_that_gave_them(self):
+        self.add_cards('Monument', 'Bishop')
+        for zone, quantity in (('HAND', 1), ('IN_PLAY', 2)):
+            self.event('Alice', 'PLAY', 'Monument', quantity=quantity, from_zone=zone, cause="King's Court")
+        self.event('Alice', 'VP_TOKEN', 'Monument', quantity=3)  # the card is the source, so no cause is needed
+        self.event('Alice', 'VP_TOKEN', 'Monument', turn=2, cause='Monument')
+        self.event('Bob', 'VP_TOKEN', 'Bishop', quantity=2)
+        self.event('Alice', 'TRASH', 'Estate', active_player='Bob', cause='Bishop')
+        monument = ['Monument:', '  - self: VP_TOKEN 4x Monument in 1 game']
+        self.assertEqual(call('get_card_effects', 'Alice', 'Monument').split('\n')[1:-1], monument)
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:-1],
+                         ["King's Court:", '  - self: PLAY 3x Monument in 1 game', *monument])
+        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:-1], [
+            'Bishop:', '  - self: VP_TOKEN 2x Bishop in 1 game', '  - opponents: TRASH 1x Estate in 1 game'])
 
     def add_cards(self, *names, rules_text=None, victory=False):
         start = self.run_sql('SELECT COUNT(*) FROM cards')[0][0]
