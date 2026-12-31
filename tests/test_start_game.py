@@ -83,7 +83,14 @@ class StartGameTests(unittest.TestCase):
         for uses, text in ((True, 'Platinum and Colony: in use.'), (False, 'Platinum and Colony: not in use.')):
             self.cur.inserts.clear()
             self.assertIn(text, start(['Alice', 'Bob'], uses))
-            self.assertEqual([p[-1] for table, p in self.cur.inserts if table == 'games'], [uses])
+            self.assertEqual([p[3] for table, p in self.cur.inserts if table == 'games'], [uses])
+
+    def test_test_game_is_optional_and_saved(self):
+        for kwargs, saved in (({}, False), ({'test_game': False}, False), ({'test_game': True}, True)):
+            with self.subTest(kwargs=kwargs):
+                self.cur.inserts.clear()
+                self.assertEqual('This is a test game' in start(['Alice', 'Bob'], **kwargs), saved)
+                self.assertEqual([p[-1] for table, p in self.cur.inserts if table == 'games'], [saved])
 
     def test_unknown_name_writes_nothing_and_lists_players(self):
         result = start(['Alice', 'Bbo'])

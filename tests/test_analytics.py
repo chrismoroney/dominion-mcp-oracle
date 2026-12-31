@@ -1,4 +1,5 @@
 """Favorite cards, win rates and strategy labels (offline; the SQL itself is not run)."""
+import inspect
 import unittest
 from unittest.mock import MagicMock, patch
 from test_recording_tools import oracle, call
@@ -9,20 +10,21 @@ def history(name, available, bought_in, copies=None, wins_with=0, wins_without=0
                 copies=bought_in if copies is None else copies, wins_without=wins_without)
 
 
-def card(game, name, added=0, kind='is_action', trashed=0, won=False, attack=False):
-    return dict(game_id=game, won=won, name=name, added=added, trashed=trashed, is_attack=attack,
+def card(game, name, added=0, kind='is_action', trashed=0, won=False, attack=False, test=False):
+    return dict(game_id=game, is_test=test, won=won, name=name, added=added, trashed=trashed, is_attack=attack,
                 **{column: column == kind for column in ('is_action', 'is_treasure')})
 
 
-def shared(placement_a, placement_b, score_a=None, score_b=None):
-    return dict(placement_a=placement_a, placement_b=placement_b, score_a=score_a, score_b=score_b)
+def shared(placement_a, placement_b, score_a=None, score_b=None, test=False):
+    return dict(is_test=test, placement_a=placement_a, placement_b=placement_b, score_a=score_a, score_b=score_b)
 
 
 class AnalyticsTests(unittest.TestCase):
-    def run_tool(self, name, rows, *args, player='P001', find=None, **kwargs):
+    def run_tool(self, name, rows, *args, player='P001', find=None, test_games=0, **kwargs):
         self.conn = MagicMock()
         self.cur = self.conn.cursor.return_value.__enter__.return_value
         self.cur.fetchall.return_value = rows
+        self.cur.fetchone.return_value = (test_games,)
         with patch.object(oracle, 'get_db_connection', return_value=self.conn), \
                 patch.object(oracle, 'find_registered_player', return_value=player, side_effect=find):
             result = call(name, *args, **kwargs)
@@ -82,9 +84,9 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIn('Engine: 1 game, won 0 of 1 (0%)', result)
         self.assertIn('G-1: Big Money, won. Added 1 Actions (1 Attacks) and 7 Treasures; trashed 2. Actions: 1 Witch', result)
 
-    def head_to_head(self, rows, player_a='Chris', player_b='Dad'):
+    def head_to_head(self, rows, player_a='Chris', player_b='Dad', **kwargs):
         players = {'Chris': 'P001', 'CJ': 'P001', 'Dad': 'P002'}
-        return self.run_tool('get_head_to_head', rows, player_a, player_b, find=lambda cur, name: players.get(name))
+        return self.run_tool('get_head_to_head', rows, player_a, player_b, find=lambda cur, name: players.get(name), **kwargs)
 
     def test_head_to_head_compares_only_the_two_placements(self):
         result = self.head_to_head([shared(1, 2, 30, 20), shared(2, 4, 25, 10), shared(3, 2, 12, 18),
@@ -95,7 +97,8 @@ class AnalyticsTests(unittest.TestCase):
             '  - P002 finished ahead: 1 of 5 (20%)',
             '  - Tied: 1 of 5 (20%)',
             '  - Average score: P001 25.6 VP, P002 21.6 VP (both scores recorded in 5 of 5 games)',
-            '  - Average margin: P001 by 4.0 VP'])
+            '  - Average margin: P001 by 4.0 VP',
+            'Test games left out: 0.'])
         self.assertEqual(self.cur.execute.call_args.args[1], ('P001', 'P002'))
 
     def test_head_to_head_flags_small_samples(self):
@@ -121,7 +124,47 @@ class AnalyticsTests(unittest.TestCase):
                                (('Chris', 'CJ'), "'Chris' and 'CJ' are both P001")):
             self.assertIn(message, self.head_to_head([], *names))
             self.cur.execute.assert_not_called()
-        self.assertEqual(self.head_to_head([]), 'No finished games found with both P001 and P002.')
+        self.assertEqual(self.head_to_head([]), 'No finished games found with both P001 and P002.\nTest games left out: 0.')
+
+    def test_card_reports_filter_and_count_test_games(self):
+        for tool in ('get_favorite_cards', 'get_card_win_rates'):
+            for rows in ([history('Witch', 9, 5)], []):  # also said when nothing else is left to report
+                with self.subTest(tool=tool, rows=len(rows)):
+                    self.assertTrue(self.run_tool(tool, rows, 'Chris', test_games=3).endswith('\nTest games left out: 3.'))
+                    self.assertFalse(self.cur.execute.call_args.args[1]['include_test_games'])
+                    result = self.run_tool(tool, rows, 'Chris', test_games=3, include_test_games=True)
+                    self.assertTrue(result.endswith('\nTest games included: 3.'))
+                    self.assertTrue(self.cur.execute.call_args.args[1]['include_test_games'])
+
+    def test_head_to_head_leaves_out_test_games(self):
+        rows = [shared(1, 2, 30, 20), shared(2, 1, 10, 50, test=True)]
+        result = self.head_to_head(rows)
+        self.assertIn('P001 finished ahead: 1 of 1 (100%)', result)
+        self.assertTrue(result.endswith('\nTest games left out: 1.'))
+        result = self.head_to_head(rows, include_test_games=True)
+        self.assertIn('P001 finished ahead: 1 of 2 (50%)', result)
+        self.assertTrue(result.endswith('\nTest games included: 1.'))
+        self.assertEqual(self.head_to_head(rows[1:]),
+                         'No finished games found with both P001 and P002.\nTest games left out: 1.')
+
+    def test_strategy_leaves_out_test_games_and_counts_each_once(self):
+        rows = [card('G-1', 'Village', 6, won=True), card('G-2', 'Gold', 5, 'is_treasure', test=True),
+                card('G-2', 'Silver', 1, 'is_treasure', test=True)]
+        result = self.run_tool('get_player_strategy', rows, 'Chris')
+        self.assertIn('over 1 finished game(s)', result)
+        self.assertNotIn('G-2', result)
+        self.assertTrue(result.endswith('\nTest games left out: 1.'))
+        result = self.run_tool('get_player_strategy', rows, 'Chris', include_test_games=True)
+        self.assertIn('over 2 finished game(s)', result)
+        self.assertIn('G-2: Big Money', result)
+        self.assertTrue(result.endswith('\nTest games included: 1.'))
+
+    def test_every_report_across_games_can_include_test_games(self):
+        for tool in ('get_player_stats', 'get_favorite_cards', 'get_card_win_rates', 'get_head_to_head',
+                     'get_player_strategy', 'get_card_effects', 'get_repeated_cards'):
+            function = getattr(oracle, tool)
+            option = inspect.signature(getattr(function, 'fn', function)).parameters['include_test_games']
+            self.assertIs(option.default, False, tool)
 
 
 if __name__ == '__main__':

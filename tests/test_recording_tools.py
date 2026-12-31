@@ -96,8 +96,36 @@ class RecordingTests(unittest.TestCase):
         self.assertIn('Added note', call('add_game_note', 'G-520', 'Turns 3-10 simulated'))
         self.assertEqual(self.cur.execute.call_args.args[1], ('Turns 3-10 simulated', 'G-520'))
         for uses, text in ((True, 'in use'), (False, 'not in use'), (None, 'not recorded')):
-            self.cur.fetchone.return_value = ('Turns 3-10 simulated', uses)
+            self.cur.fetchone.return_value = ('Turns 3-10 simulated', uses, False)
             self.assertEqual(call('get_game_notes', 'G-520'), f'Platinum and Colony: {text}.\nTurns 3-10 simulated')
+
+    def test_notes_show_a_test_game(self):
+        self.cur.fetchone.return_value = (None, False, True)
+        self.assertEqual(call('get_game_notes', 'G-520'), 'This is a test game, so statistics leave it out.\n'
+                         'Platinum and Colony: not in use.\nNo notes recorded.')
+
+    def updates(self):
+        return [c.args[1] for c in self.cur.execute.call_args_list if c.args[0].startswith('UPDATE')]
+
+    def test_set_test_game_changes_only_games_that_differ(self):
+        self.cur.fetchall.return_value = [('G-1', False), ('G-2', True), ('G-3', False)]
+        result = call('set_test_game', ['G-1', ' G-2 ', 'G-3', 'G-1'], True)
+        self.assertEqual(result, 'Marked 2 game(s) as test games: G-1, G-3.\nAlready test games: G-2.')
+        self.assertEqual(self.updates(), [(True, ['G-1', 'G-3'])])
+        self.conn.commit.assert_called_once()
+
+    def test_set_test_game_can_unmark(self):
+        self.cur.fetchall.return_value = [('G-1', True)]
+        self.assertEqual(call('set_test_game', ['G-1'], False), 'Marked 1 game(s) as normal games: G-1.')
+        self.assertEqual(self.updates(), [(False, ['G-1'])])
+
+    def test_set_test_game_changes_nothing_if_any_id_is_wrong(self):
+        self.cur.fetchall.return_value = [('G-1', False)]
+        self.assertEqual(call('set_test_game', ['G-1', 'G-99', 'G-98'], True), 'No changes made: Not found: G-99, G-98.')
+        for ids in ([], ['G-1', ' ']):
+            self.assertIn('No changes made', call('set_test_game', ids, True))
+        self.assertEqual(self.updates(), [])
+        self.conn.commit.assert_not_called()
 
     def test_ordered_events_preserve_input_sequence(self):
         events = [oracle.RecordedEvent(action_type=action, card_identifier=card, quantity=qty)
