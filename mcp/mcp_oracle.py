@@ -600,6 +600,62 @@ def get_card_win_rates(player_identifier: str | None = None, min_games: int = 1)
 
 
 @mcp.tool()
+def get_head_to_head(player_a: str, player_b: str) -> str:
+    """Compares two players in the finished games they both played, e.g. "does Chris usually beat Dad?".
+
+    Reports games shared, how often each finished ahead of the other, ties (the same placement),
+    average scores and the average score margin. In games with more players only these two placements
+    are compared, so finishing ahead does not mean winning the game. Averages use only games where both
+    scores were recorded. Simulated games count too.
+    """
+    def analyze(cur, first):
+        second = find_registered_player(cur, player_b.strip())
+        if second is None:
+            return f"No registered player matches '{player_b}'."
+        if first == second:
+            return f"'{player_a}' and '{player_b}' are both {first}. Name two different players."
+        cur.execute("""
+            SELECT a.placement AS placement_a, b.placement AS placement_b, a.score AS score_a, b.score AS score_b
+            FROM games g
+            JOIN gameplayers a ON a.game_id = g.game_id AND a.player_id = %s
+            JOIN gameplayers b ON b.game_id = g.game_id AND b.player_id = %s
+            WHERE g.winning_score IS NOT NULL;
+        """, (first, second))
+        rows = cur.fetchall()
+        if not rows:
+            return f"No finished games found with both {first} and {second}."
+
+        placed = [(row['placement_a'], row['placement_b']) for row in rows
+                  if row['placement_a'] is not None and row['placement_b'] is not None]
+        scored = [(row['score_a'], row['score_b']) for row in rows
+                  if row['score_a'] is not None and row['score_b'] is not None]
+        few = " Few games, so treat this as tentative." if len(rows) < SMALL_SAMPLE else ""
+        lines = [f"Head to head for {first} and {second} over {len(rows)} shared finished game(s).{few}"]
+
+        def few_recorded(games):
+            """Flags a figure that rests on few games when the heading has not already said so."""
+            return " - few games" if len(games) < SMALL_SAMPLE <= len(rows) else ""
+        if placed:
+            flag = few_recorded(placed)
+            lines += [f"  - {first} finished ahead: {rate(sum(a < b for a, b in placed), len(placed))}{flag}",
+                      f"  - {second} finished ahead: {rate(sum(b < a for a, b in placed), len(placed))}{flag}",
+                      f"  - Tied: {rate(sum(a == b for a, b in placed), len(placed))}{flag}"]
+        if len(placed) < len(rows):
+            lines.append(f"  - Placements not recorded for both players: {rate(len(rows) - len(placed), len(rows))}")
+        if scored:
+            average_a, average_b = (sum(scores) / len(scored) for scores in zip(*scored))
+            margin = sum(a - b for a, b in scored) / len(scored)
+            leader = f"{first if margin > 0 else second} by {abs(margin):.1f} VP" if margin else "even"
+            lines += [f"  - Average score: {first} {average_a:.1f} VP, {second} {average_b:.1f} VP "
+                      f"(both scores recorded in {len(scored)} of {len(rows)} games){few_recorded(scored)}",
+                      f"  - Average margin: {leader}"]
+        else:
+            lines.append("  - No games with both scores recorded.")
+        return "\n".join(lines)
+    return run_analysis(player_a, analyze)
+
+
+@mcp.tool()
 def get_player_strategy(player_identifier: str) -> str:
     """Describes a player's strategy per finished game and overall, with wins for each.
 
