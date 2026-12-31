@@ -577,6 +577,11 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('Witch: bought in 1 of 2 (50%) games, 2 copies', call('get_favorite_cards', 'Alice'))
         self.assertIn('Witch: won 1 of 1 (100%) when bought, 0 of 1 (0%) when available', call('get_card_win_rates', 'Alice'))
         self.assertIn('Big Money: 2 games, won 1 of 2', call('get_player_strategy', 'Alice'))
+        self.new_game('G-3')  # unfinished, so not shared yet
+        result = call('get_head_to_head', 'Alice', 'Bob')
+        self.assertIn('over 2 shared finished game(s)', result)
+        self.assertIn('P001 finished ahead: 1 of 2 (50%)', result)
+        self.assertIn('Average score: P001 20.0 VP, P002 20.0 VP', result)
 
     def test_repeated_cards(self):
         self.add_cards('Tiara', 'Flagship', 'Vassal')

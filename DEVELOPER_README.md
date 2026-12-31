@@ -96,6 +96,9 @@ These only read the database. They use finished games (those with results from
   by how often the player buys them when available. Cards seen in few games rank lower.
 - `get_card_win_rates(player_identifier, min_games)`: win rate when a Kingdom card was
   bought and when it was available but not bought, for one player or everyone.
+- `get_head_to_head(player_a, player_b)`: for finished games both players were in, how often
+  each finished ahead of the other, ties, average scores and average margin. Compares only
+  these two placements in larger games. Averages use games where both scores were recorded.
 - `get_player_strategy(player_identifier)`: labels each game by the share of Actions among
   the Actions and Treasures added: Big Money (up to 25%), Engine (60% or more) or Mixed.
   This is a rough estimate. The cutoffs are constants in `mcp/mcp_oracle.py`.

@@ -14,13 +14,17 @@ def card(game, name, added=0, kind='is_action', trashed=0, won=False, attack=Fal
                 **{column: column == kind for column in ('is_action', 'is_treasure')})
 
 
+def shared(placement_a, placement_b, score_a=None, score_b=None):
+    return dict(placement_a=placement_a, placement_b=placement_b, score_a=score_a, score_b=score_b)
+
+
 class AnalyticsTests(unittest.TestCase):
-    def run_tool(self, name, rows, *args, player='P001', **kwargs):
+    def run_tool(self, name, rows, *args, player='P001', find=None, **kwargs):
         self.conn = MagicMock()
         self.cur = self.conn.cursor.return_value.__enter__.return_value
         self.cur.fetchall.return_value = rows
         with patch.object(oracle, 'get_db_connection', return_value=self.conn), \
-                patch.object(oracle, 'find_registered_player', return_value=player):
+                patch.object(oracle, 'find_registered_player', return_value=player, side_effect=find):
             result = call(name, *args, **kwargs)
         self.conn.set_session.assert_called_once_with(readonly=True)
         self.conn.close.assert_called_once()
@@ -77,6 +81,47 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIn('Big Money: 1 game, won 1 of 1 (100%)', result)
         self.assertIn('Engine: 1 game, won 0 of 1 (0%)', result)
         self.assertIn('G-1: Big Money, won. Added 1 Actions (1 Attacks) and 7 Treasures; trashed 2. Actions: 1 Witch', result)
+
+    def head_to_head(self, rows, player_a='Chris', player_b='Dad'):
+        players = {'Chris': 'P001', 'CJ': 'P001', 'Dad': 'P002'}
+        return self.run_tool('get_head_to_head', rows, player_a, player_b, find=lambda cur, name: players.get(name))
+
+    def test_head_to_head_compares_only_the_two_placements(self):
+        result = self.head_to_head([shared(1, 2, 30, 20), shared(2, 4, 25, 10), shared(3, 2, 12, 18),
+                                    shared(1, 1, 40, 40), shared(2, 3, 21, 20)], ' Chris ', ' Dad')
+        self.assertEqual(result.splitlines(), [
+            'Head to head for P001 and P002 over 5 shared finished game(s).',
+            '  - P001 finished ahead: 3 of 5 (60%)',
+            '  - P002 finished ahead: 1 of 5 (20%)',
+            '  - Tied: 1 of 5 (20%)',
+            '  - Average score: P001 25.6 VP, P002 21.6 VP (both scores recorded in 5 of 5 games)',
+            '  - Average margin: P001 by 4.0 VP'])
+        self.assertEqual(self.cur.execute.call_args.args[1], ('P001', 'P002'))
+
+    def test_head_to_head_flags_small_samples(self):
+        result = self.head_to_head([shared(2, 1, 10, 13)] * 4)
+        self.assertIn('4 shared finished game(s). Few games, so treat this as tentative.', result)
+        self.assertIn('Average margin: P002 by 3.0 VP', result)
+        self.assertNotIn('- few games', result)  # the heading already says so
+
+    def test_head_to_head_leaves_out_missing_scores_and_placements(self):
+        result = self.head_to_head([shared(1, 2, 30, 20), shared(1, 2, 90, None), shared(2, 1, None, 50),
+                                    shared(1, 2), shared(None, None, 20, 30)])
+        self.assertIn('P001 finished ahead: 3 of 4 (75%) - few games', result)
+        self.assertIn('Placements not recorded for both players: 1 of 5 (20%)', result)
+        self.assertIn('P001 25.0 VP, P002 25.0 VP (both scores recorded in 2 of 5 games) - few games', result)
+        self.assertIn('Average margin: even', result)
+        result = self.head_to_head([shared(1, 2)] * 5)
+        self.assertIn('No games with both scores recorded', result)
+        self.assertNotIn('Average', result)
+
+    def test_head_to_head_needs_two_known_players_with_shared_games(self):
+        for names, message in ((('Chirs', 'Dad'), "No registered player matches 'Chirs'"),
+                               (('Chris', 'Dda'), "No registered player matches 'Dda'"),
+                               (('Chris', 'CJ'), "'Chris' and 'CJ' are both P001")):
+            self.assertIn(message, self.head_to_head([], *names))
+            self.cur.execute.assert_not_called()
+        self.assertEqual(self.head_to_head([]), 'No finished games found with both P001 and P002.')
 
 
 if __name__ == '__main__':
