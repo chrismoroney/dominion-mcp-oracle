@@ -606,26 +606,43 @@ def describe_turn(turn_number: int, player_id: str, active_player_id: str | None
 # READ TOOLS (Analytics)
 # ==========================================
 
+TEST_GAME_TEXT = "This is a test game, so statistics leave it out."
+
+def describe_test_games(count: int, included: bool) -> str:
+    """The last line of every report across games. count is the test games the report could have used."""
+    return f"\nTest games {'included' if included else 'left out'}: {count}."
+
 @mcp.tool()
-def get_player_stats(player_identifier: str) -> str:
-    """Retrieves stats for games with recorded placements. Includes simulated games;
-    check game notes for provenance. Accepts player name, alias or ID.
+def get_player_stats(player_identifier: str, include_test_games: bool = False) -> str:
+    """Retrieves stats for games with recorded placements. Accepts player name, alias or ID.
+
+    Test games are left out unless include_test_games is true.
     """
     conn = get_db_connection()
     cur = conn.cursor()
     actual_player_id = resolve_player_id(cur, player_identifier)
     
-    query = "SELECT COUNT(*) as games_played, COUNT(CASE WHEN placement = 1 THEN 1 END) as wins, AVG(score) as avg_score FROM gameplayers WHERE player_id = %s AND placement IS NOT NULL;"
-    cur.execute(query, (actual_player_id,))
+    query = """
+        WITH results AS (
+            SELECT gp.placement, gp.score, g.is_test
+            FROM gameplayers gp JOIN games g ON g.game_id = gp.game_id
+            WHERE gp.player_id = %s AND gp.placement IS NOT NULL
+        )
+        SELECT COUNT(*) AS games_played, COUNT(CASE WHEN placement = 1 THEN 1 END) AS wins, AVG(score) AS avg_score,
+               (SELECT COUNT(*) FROM results WHERE is_test) AS test_games
+        FROM results WHERE %s OR NOT is_test;
+    """
+    cur.execute(query, (actual_player_id, include_test_games))
     row = cur.fetchone()
     cur.close()
     conn.close()
     
-    if not row or row['games_played'] == 0:
-        return f"No data found for player {actual_player_id}."
+    tests = describe_test_games(row['test_games'], include_test_games)
+    if row['games_played'] == 0:
+        return f"No data found for player {actual_player_id}.{tests}"
         
     win_rate = (row['wins'] / row['games_played']) * 100
-    return f"Player {actual_player_id} Stats:\n- Games Played: {row['games_played']}\n- Wins: {row['wins']} ({win_rate:.1f}% Win Rate)\n- Avg Score: {format(row['avg_score'], '.1f') if row['avg_score'] is not None else 'unknown'} VP"
+    return f"Player {actual_player_id} Stats:\n- Games Played: {row['games_played']}\n- Wins: {row['wins']} ({win_rate:.1f}% Win Rate)\n- Avg Score: {format(row['avg_score'], '.1f') if row['avg_score'] is not None else 'unknown'} VP{tests}"
 
 SMALL_SAMPLE = 5  # Fewer games than this is flagged as too few to rely on.
 MIN_TURNS_AVAILABLE = 5  # Divine Wind games count for a card only if its pile was out this many of a player's turns.
@@ -638,8 +655,9 @@ MIN_CARDS_FOR_STRATEGY = 5
 def rate(part: int, whole: int) -> str:
     return f"{part} of {whole} ({part / whole:.0%})" if whole else "no games"
 
-def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -> list:
+def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool, include_test_games: bool) -> tuple[list, int]:
     """Per Kingdom card: games it was available, games bought, copies bought, and wins.
+    Also returns how many test games these include or would have included.
 
     One "game" is one player in one game. Games where the player has no recorded BUY are
     left out, since an unlogged game would look like a choice not to buy. Events count too, but
@@ -650,6 +668,17 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
     ones would make every card look more popular. The switch is found from the recorded Omen plays;
     if they do not add up to it, every pile counts.
     """
+    params = {'player_id': player_id, 'include_unfinished': include_unfinished, 'include_test_games': include_test_games,
+              'omens': list(OMENS), 'player_counts': list(SUN_TOKENS), 'tokens': list(SUN_TOKENS.values()),
+              'landscapes': list(LANDSCAPES), 'min_turns': MIN_TURNS_AVAILABLE}
+    cur.execute("""
+        SELECT COUNT(*) FROM games g
+        WHERE g.is_test AND (%(include_unfinished)s OR g.winning_score IS NOT NULL)
+          AND g.game_id IN (SELECT game_id FROM gamekingdomcards WHERE role IS DISTINCT FROM 'RIVERBOAT')
+          AND g.game_id IN (SELECT game_id FROM gameevents WHERE action_type = 'BUY' AND quantity > 0
+                              AND (%(player_id)s::text IS NULL OR player_id = %(player_id)s));
+    """, params)
+    test_games = cur.fetchone()[0]
     cur.execute(f"""
         WITH omens AS (
             SELECT e.game_id, e.turn_number, e.event_id, COALESCE(e.active_player_id, e.player_id) AS player_id,
@@ -685,6 +714,7 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
             FROM gameplayers gp JOIN games g ON g.game_id = gp.game_id
             WHERE (%(player_id)s::text IS NULL OR gp.player_id = %(player_id)s)
               AND (%(include_unfinished)s OR g.winning_score IS NOT NULL)
+              AND (%(include_test_games)s OR NOT g.is_test)
               AND EXISTS (SELECT 1 FROM bought b WHERE b.game_id = gp.game_id AND b.player_id = gp.player_id)
         )
         SELECT c.name || CASE WHEN c.rules_text = 'Event' THEN ' (Event)' ELSE '' END AS name,
@@ -701,10 +731,8 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool) -
         WHERE t.game_id IS NULL OR c.rules_text = ANY(%(landscapes)s)
            OR CASE WHEN k.role = 'DIVINE_WIND' THEN t.new_turns ELSE t.old_turns END >= %(min_turns)s
         GROUP BY c.card_id, c.name, c.rules_text;
-    """, {'player_id': player_id, 'include_unfinished': include_unfinished, 'omens': list(OMENS),
-          'player_counts': list(SUN_TOKENS), 'tokens': list(SUN_TOKENS.values()), 'landscapes': list(LANDSCAPES),
-          'min_turns': MIN_TURNS_AVAILABLE})
-    return cur.fetchall()
+    """, params)
+    return cur.fetchall(), test_games
 
 def classify_strategy(actions: int, treasures: int) -> str:
     """Labels a game by the Actions and Treasures the player bought or gained."""
@@ -734,20 +762,24 @@ def run_analysis(player_identifier: str | None, analyze) -> str:
 
 
 @mcp.tool()
-def get_favorite_cards(player_identifier: str, limit: int = 5, include_unfinished: bool = False) -> str:
+def get_favorite_cards(player_identifier: str, limit: int = 5, include_unfinished: bool = False,
+                       include_test_games: bool = False) -> str:
     """Ranks the Kingdom cards a player chooses most, e.g. "what is Chris's favorite card?".
 
     A favorite is a card the player buys in a large share of the games where it was
     available, not the one with the most copies. Cards seen in few games rank lower.
     Counts BUY events only, in finished games unless include_unfinished is true.
-    Basic cards such as Silver and Province are excluded. Simulated games count too. When Divine
-    Wind replaced the Kingdom, piles that were out for only a few turns are left out for that game.
+    Basic cards such as Silver and Province are excluded. When Divine Wind replaced the Kingdom,
+    piles that were out for only a few turns are left out for that game. Test games are left out
+    unless include_test_games is true.
     """
     def analyze(cur, player_id):
-        bought = [row for row in kingdom_card_history(cur, player_id, include_unfinished) if row['bought_in']]
+        history, test_games = kingdom_card_history(cur, player_id, include_unfinished, include_test_games)
+        tests = describe_test_games(test_games, include_test_games)
+        bought = [row for row in history if row['bought_in']]
         if not bought:
             return (f"No Kingdom card buys found for {player_id} in "
-                    f"{'any game' if include_unfinished else 'finished games'}.")
+                    f"{'any game' if include_unfinished else 'finished games'}.{tests}")
         # Adding one bought and one not-bought game keeps 1 of 1 from outranking 9 of 10.
         bought.sort(key=lambda row: (-(row['bought_in'] + 1) / (row['available'] + 2), -row['copies'], row['name']))
         lines = [f"Favorite Kingdom cards and Events for {player_id}, by how often they buy it when available:"]
@@ -755,25 +787,29 @@ def get_favorite_cards(player_identifier: str, limit: int = 5, include_unfinishe
             few = " - few games" if row['available'] < SMALL_SAMPLE else ""
             lines.append(f"  {place}. {row['name']}: bought in {rate(row['bought_in'], row['available'])} games, "
                          f"{row['copies']} copies{few}")
-        return "\n".join(lines)
+        return "\n".join(lines) + tests
     return run_analysis(player_identifier, analyze)
 
 
 @mcp.tool()
-def get_card_win_rates(player_identifier: str | None = None, min_games: int = 1) -> str:
+def get_card_win_rates(player_identifier: str | None = None, min_games: int = 1,
+                       include_test_games: bool = False) -> str:
     """Compares win rates in finished games when a Kingdom card was bought and when it was not.
 
     Covers one player, or every player if player_identifier is omitted. Only games with
     the card in the Kingdom count. min_games hides cards bought in fewer games. Ordered
-    by games bought in. A shared win counts as a win. Simulated games count too. When Divine
-    Wind replaced the Kingdom, piles out for only a few turns are left out for that game. This
-    shows which cards go along with winning, not that a card causes wins.
+    by games bought in. A shared win counts as a win. When Divine Wind replaced the Kingdom,
+    piles out for only a few turns are left out for that game. Test games are left out unless
+    include_test_games is true. This shows which cards go along with winning, not that a card
+    causes wins.
     """
     def analyze(cur, player_id):
-        rows = [row for row in kingdom_card_history(cur, player_id, False) if row['bought_in'] >= max(min_games, 1)]
+        history, test_games = kingdom_card_history(cur, player_id, False, include_test_games)
+        tests = describe_test_games(test_games, include_test_games)
+        rows = [row for row in history if row['bought_in'] >= max(min_games, 1)]
         who = player_id or "all players"
         if not rows:
-            return f"No finished games with enough recorded buys found for {who}."
+            return f"No finished games with enough recorded buys found for {who}.{tests}"
         rows.sort(key=lambda row: (-row['bought_in'], row['name']))
         lines = [f"Win rates by Kingdom card for {who} (one game = one player's result):"]
         for row in rows:
@@ -781,18 +817,18 @@ def get_card_win_rates(player_identifier: str | None = None, min_games: int = 1)
             few = " - few games" if min(row['bought_in'], skipped) < SMALL_SAMPLE else ""
             lines.append(f"  - {row['name']}: won {rate(row['wins_with'], row['bought_in'])} when bought, "
                          f"{rate(row['wins_without'], skipped)} when available but not bought{few}")
-        return "\n".join(lines)
+        return "\n".join(lines) + tests
     return run_analysis(player_identifier, analyze)
 
 
 @mcp.tool()
-def get_head_to_head(player_a: str, player_b: str) -> str:
+def get_head_to_head(player_a: str, player_b: str, include_test_games: bool = False) -> str:
     """Compares two players in the finished games they both played, e.g. "does Chris usually beat Dad?".
 
     Reports games shared, how often each finished ahead of the other, ties (the same placement),
     average scores and the average score margin. In games with more players only these two placements
     are compared, so finishing ahead does not mean winning the game. Averages use only games where both
-    scores were recorded. Simulated games count too.
+    scores were recorded. Test games are left out unless include_test_games is true.
     """
     def analyze(cur, first):
         second = find_registered_player(cur, player_b.strip())
@@ -801,15 +837,18 @@ def get_head_to_head(player_a: str, player_b: str) -> str:
         if first == second:
             return f"'{player_a}' and '{player_b}' are both {first}. Name two different players."
         cur.execute("""
-            SELECT a.placement AS placement_a, b.placement AS placement_b, a.score AS score_a, b.score AS score_b
+            SELECT a.placement AS placement_a, b.placement AS placement_b, a.score AS score_a, b.score AS score_b,
+                   g.is_test
             FROM games g
             JOIN gameplayers a ON a.game_id = g.game_id AND a.player_id = %s
             JOIN gameplayers b ON b.game_id = g.game_id AND b.player_id = %s
             WHERE g.winning_score IS NOT NULL;
         """, (first, second))
-        rows = cur.fetchall()
+        shared = cur.fetchall()
+        tests = describe_test_games(sum(row['is_test'] for row in shared), include_test_games)
+        rows = [row for row in shared if include_test_games or not row['is_test']]
         if not rows:
-            return f"No finished games found with both {first} and {second}."
+            return f"No finished games found with both {first} and {second}.{tests}"
 
         placed = [(row['placement_a'], row['placement_b']) for row in rows
                   if row['placement_a'] is not None and row['placement_b'] is not None]
@@ -837,12 +876,12 @@ def get_head_to_head(player_a: str, player_b: str) -> str:
                       f"  - Average margin: {leader}"]
         else:
             lines.append("  - No games with both scores recorded.")
-        return "\n".join(lines)
+        return "\n".join(lines) + tests
     return run_analysis(player_a, analyze)
 
 
 @mcp.tool()
-def get_player_strategy(player_identifier: str) -> str:
+def get_player_strategy(player_identifier: str, include_test_games: bool = False) -> str:
     """Describes a player's strategy per finished game and overall, with wins for each.
 
     The label is a rough estimate from the cards bought or gained: Big Money when Actions
@@ -850,11 +889,11 @@ def get_player_strategy(player_identifier: str) -> str:
     between. It does not detect rushes or judge how cards combine; use the listed cards to
     say more. Cards gained or trashed because of an opponent (Swindler, Witch, Corsair) are left
     out, since the player did not choose them; trashing to an opponent's Bishop is a choice, so it
-    counts. Simulated games count too.
+    counts. Test games are left out unless include_test_games is true.
     """
     def analyze(cur, player_id):
         cur.execute("""
-            SELECT e.game_id, gp.placement = 1 AS won, c.name, c.is_action, c.is_treasure, c.is_attack,
+            SELECT e.game_id, g.is_test, gp.placement = 1 AS won, c.name, c.is_action, c.is_treasure, c.is_attack,
                    COALESCE(SUM(e.quantity) FILTER (WHERE e.action_type IN ('BUY', 'GAIN')), 0) AS added,
                    COALESCE(SUM(e.quantity) FILTER (WHERE e.action_type = 'TRASH'
                                                    AND e.from_zone IS DISTINCT FROM 'SUPPLY'), 0) AS trashed
@@ -867,14 +906,18 @@ def get_player_strategy(player_identifier: str) -> str:
               AND (e.active_player_id IS NULL OR e.active_player_id = e.player_id OR cause.name = ANY(%s)
                    OR (cause.name, e.action_type) = ('Cutthroat', 'GAIN'))
               AND NOT (e.action_type = 'TRASH' AND cause.name IS NOT DISTINCT FROM 'Corsair')
-            GROUP BY e.game_id, g.date_played, gp.placement, c.card_id
+            GROUP BY e.game_id, g.is_test, g.date_played, gp.placement, c.card_id
             ORDER BY g.date_played, e.game_id, added DESC, c.name;
         """, (player_id, list(OWN_EFFECT_CARDS + OPPONENT_CHOICE_CARDS)))
-        games = {}
+        games, test_games = {}, set()
         for row in cur.fetchall():
-            games.setdefault(row['game_id'], []).append(row)
+            if row['is_test']:
+                test_games.add(row['game_id'])
+            if include_test_games or not row['is_test']:
+                games.setdefault(row['game_id'], []).append(row)
+        tests = describe_test_games(len(test_games), include_test_games)
         if not games:
-            return f"No finished games with recorded buys found for {player_id}."
+            return f"No finished games with recorded buys found for {player_id}.{tests}"
 
         totals, details = {}, []
         for game_id, cards in games.items():
@@ -893,16 +936,17 @@ def get_player_strategy(player_identifier: str) -> str:
         summary = [f"  - {label}: {count} game{'s' if count != 1 else ''}, won {rate(wins, count)}"
                    for label, (count, wins) in sorted(totals.items(), key=lambda item: (-item[1][0], item[0]))]
         return "\n".join([f"Strategy for {player_id} over {len(games)} finished game(s).{few}", *summary,
-                          "By game:", *details])
+                          "By game:", *details]) + tests
     return run_analysis(player_identifier, analyze)
 
-def find_shared_hits(cur, player_id: str, cause_id: str | None) -> list[dict]:
+def find_shared_hits(cur, player_id: str, cause_id: str | None, include_test_games: bool) -> tuple[list[dict], set[str]]:
     """Corsair, Blockade and Frigate hits on others without a saved owner, when this player is one of several
-    who can have caused them. Totals in the form get_card_effects uses."""
+    who can have caused them. Totals in the form get_card_effects uses, and the test games with such hits."""
     cur.execute("""
         SELECT e.game_id, e.event_id, e.player_id, e.active_player_id, e.action_type, e.quantity, e.to_zone,
-               c.name AS card, cause.name AS cause, cause.rules_text AS kind
+               c.name AS card, cause.name AS cause, cause.rules_text AS kind, g.is_test
         FROM gameevents e JOIN cards c ON c.card_id = e.card_id JOIN cards cause ON cause.card_id = e.cause_card_id
+        JOIN games g ON g.game_id = e.game_id
         WHERE cause.name = ANY(%s) AND cause.card_id = COALESCE(%s, cause.card_id) AND e.cause_player_id IS NULL
           AND e.player_id <> %s
           AND EXISTS (SELECT 1 FROM gameevents s WHERE s.game_id = e.game_id AND s.card_id = cause.card_id
@@ -913,22 +957,26 @@ def find_shared_hits(cur, player_id: str, cause_id: str | None) -> list[dict]:
     for row in cur.fetchall():
         if is_lasting_hit(row['cause'], row['action_type'], row['card'], row['to_zone'], row['player_id'] == row['active_player_id']):
             games.setdefault(row['game_id'], []).append(row)
-    totals = {}
+    totals, test_games = {}, set()
     for game_id, hits in games.items():
         possible = find_attack_owners(cur, game_id, [hit['event_id'] for hit in hits])[0]
         for hit in hits:
             owners = [owner for owner, _ in possible[hit['event_id']]]
             if len(owners) > 1 and player_id in owners:
+                if hit['is_test']:
+                    test_games.add(game_id)
+                    if not include_test_games:
+                        continue
                 total = totals.setdefault((hit['cause'], hit['kind'], hit['action_type'], hit['card']), [0, set()])
                 total[0] += hit['quantity']
                 total[1].add(game_id)
     return [{'cause': cause, 'cause_kind': kind, 'side': "opponents, from this or another player's copy", 'action_type': action,
              'name': card, 'total': total, 'games': len(played)}
-            for (cause, kind, action, card), (total, played) in totals.items()]
+            for (cause, kind, action, card), (total, played) in totals.items()], test_games
 
 
 @mcp.tool()
-def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
+def get_card_effects(player_identifier: str, cause: str | None = None, include_test_games: bool = False) -> str:
     """Counts what a player's cards caused, e.g. Curses given out by their Witch.
 
     Covers events with a recorded cause on this player's own turns, in finished and
@@ -946,9 +994,22 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
     For Masquerade, each passed card is counted twice: as PASS for the giver and RECEIVE for the
     player who got it. Opponents also pass to each other, so an opponent's RECEIVE is not always
     a card this player gave away; get_turn_log shows who passed what.
+    Test games are left out unless include_test_games is true.
     """
     def analyze(cur, player_id):
         cause_id = resolve_card_id(cur, cause) if cause else None
+        source = f"""
+            FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
+            JOIN games g ON g.game_id = e.game_id
+            JOIN cards c ON c.card_id = e.card_id
+            LEFT JOIN players owner ON owner.player_id = e.cause_player_id
+            WHERE (CASE WHEN {OWN_EFFECT_SQL}
+                        THEN e.player_id ELSE e.active_player_id END = %s OR e.cause_player_id = %s)
+              AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
+        """
+        source_params = (list(OWN_EFFECT_CARDS), player_id, player_id, cause_id)
+        cur.execute(f"SELECT DISTINCT e.game_id {source} AND g.is_test;", source_params)
+        test_games = {row[0] for row in cur.fetchall()}
         cur.execute(f"""
             SELECT cause.name AS cause, cause.rules_text AS cause_kind,
                    CASE WHEN e.cause_player_id = %s THEN 'opponents'
@@ -960,21 +1021,18 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
                         WHEN e.player_id = %s THEN 'self' ELSE 'opponents' END AS side,
                    e.action_type, c.name,
                    SUM(e.quantity) AS total, COUNT(DISTINCT e.game_id) AS games
-            FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
-            JOIN cards c ON c.card_id = e.card_id
-            LEFT JOIN players owner ON owner.player_id = e.cause_player_id
-            WHERE (CASE WHEN {OWN_EFFECT_SQL}
-                        THEN e.player_id ELSE e.active_player_id END = %s OR e.cause_player_id = %s)
-              AND e.cause_card_id = COALESCE(%s, e.cause_card_id)
+            {source} AND (%s OR NOT g.is_test)
             GROUP BY cause.name, cause.rules_text, side, e.action_type, c.name
             ORDER BY cause.name, side DESC, total DESC, e.action_type, c.name;
-        """, (player_id, player_id, list(OWN_EFFECT_CARDS), player_id, player_id, cause_id))
+        """, (player_id, player_id, *source_params, include_test_games))
         rows = cur.fetchall()
-        for shared in find_shared_hits(cur, player_id, cause_id):
+        shared_hits, shared_test_games = find_shared_hits(cur, player_id, cause_id, include_test_games)
+        tests = describe_test_games(len(test_games | shared_test_games), include_test_games)
+        for shared in shared_hits:
             place = max((i + 1 for i, row in enumerate(rows) if row['cause'] == shared['cause']), default=len(rows))
             rows.insert(place, shared)
         if not rows:
-            return f"No events with a recorded cause found for {player_id}{f' and {cause}' if cause else ''}."
+            return f"No events with a recorded cause found for {player_id}{f' and {cause}' if cause else ''}.{tests}"
         lines = [f"Recorded effects of {player_id}'s cards. Causes are optional, so these are "
                  "minimum counts."]
         current = None
@@ -985,12 +1043,12 @@ def get_card_effects(player_identifier: str, cause: str | None = None) -> str:
                 lines.append(f"{current}{kind}:")
             lines.append(f"  - {row['side']}: {row['action_type']} {row['total']}x {row['name']}"
                          f" in {row['games']} game{'s' if row['games'] != 1 else ''}")
-        return "\n".join(lines)
+        return "\n".join(lines) + tests
     return run_analysis(player_identifier, analyze)
 
 
 @mcp.tool()
-def get_repeated_cards(player_identifier: str | None = None) -> str:
+def get_repeated_cards(player_identifier: str | None = None, include_test_games: bool = False) -> str:
     """Counts how often players doubled or tripled a card, e.g. Smithy with King's Court.
 
     Covers one player, or every player if player_identifier is omitted, in finished and
@@ -998,19 +1056,26 @@ def get_repeated_cards(player_identifier: str | None = None) -> str:
     and Daimyo. A card played three times by King's Court counts once, as tripled. When one of these cards
     repeats another, each is counted: King's Court on King's Court on three Monuments is one
     King's Court and three Monuments tripled. Only plays recorded with their cause can be
-    counted, so these are minimum counts: say so. Simulated games count too.
+    counted, so these are minimum counts: say so. Test games are left out unless
+    include_test_games is true.
     """
     def analyze(cur, player_id):
-        cur.execute("""
-            WITH repeats AS (SELECT * FROM unnest(%s, %s) AS r(name, plays)),
-            turns AS (
+        source = """
+            FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
+            JOIN games g ON g.game_id = e.game_id
+            JOIN unnest(%s, %s) AS r(name, plays) ON r.name = cause.name
+            JOIN cards c ON c.card_id = e.card_id
+            WHERE e.action_type = 'PLAY' AND e.player_id = COALESCE(%s, e.player_id)
+              AND (r.plays > 1 OR e.from_zone IS DISTINCT FROM 'HAND')
+        """
+        source_params = (list(REPEAT_CARDS), list(REPEAT_CARDS.values()), player_id)
+        cur.execute(f"SELECT COUNT(DISTINCT e.game_id) {source} AND g.is_test;", source_params)
+        tests = describe_test_games(cur.fetchone()[0], include_test_games)
+        cur.execute(f"""
+            WITH turns AS (
                 SELECT e.player_id, e.game_id, cause.name AS cause, r.plays, c.name,
                        CEIL(SUM(e.quantity)::numeric / r.plays)::int AS times
-                FROM gameevents e JOIN cards cause ON cause.card_id = e.cause_card_id
-                JOIN repeats r ON r.name = cause.name
-                JOIN cards c ON c.card_id = e.card_id
-                WHERE e.action_type = 'PLAY' AND e.player_id = COALESCE(%s, e.player_id)
-                  AND (r.plays > 1 OR e.from_zone IS DISTINCT FROM 'HAND')
+                {source} AND (%s OR NOT g.is_test)
                 GROUP BY e.player_id, e.game_id, e.active_player_id, e.turn_number, e.extra_turn,
                          cause.name, r.plays, c.name
             )
@@ -1019,10 +1084,10 @@ def get_repeated_cards(player_identifier: str | None = None) -> str:
             FROM turns t JOIN players p ON p.player_id = t.player_id
             GROUP BY t.player_id, p.first_name, t.cause, t.plays, t.name
             ORDER BY t.player_id, t.cause, times DESC, t.name;
-        """, (list(REPEAT_CARDS), list(REPEAT_CARDS.values()), player_id))
+        """, (*source_params, include_test_games))
         rows = cur.fetchall()
         if not rows:
-            return f"No doubled or tripled cards recorded for {player_id or 'any player'}."
+            return f"No doubled or tripled cards recorded for {player_id or 'any player'}.{tests}"
         lines = ["Doubled and tripled cards. Causes are optional, so these are minimum counts."]
         groups = {}
         for row in rows:
@@ -1036,7 +1101,7 @@ def get_repeated_cards(player_identifier: str | None = None) -> str:
                                    f"game{'s' if card['games'] != 1 else ''}" for card in cards)
                 lines.append(f"  - {cause} {'tripled' if plays == 3 else 'doubled'} {total} "
                              f"card{'s' if total != 1 else ''}: {listed}")
-        return "\n".join(lines)
+        return "\n".join(lines) + tests
     return run_analysis(player_identifier, analyze)
 
 
@@ -1673,7 +1738,7 @@ def find_registered_player(cur, identifier: str) -> str | None:
 @mcp.tool()
 def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
                      expansion_set: str = "Base 2E", notes: str = "",
-                     new_players: list[str] | None = None) -> str:
+                     new_players: list[str] | None = None, test_game: bool = False) -> str:
     """Starts a new game for registered players, matched by alias, first name or ID.
 
     List player_names in turn order, starting with whoever goes first; it is saved as the
@@ -1689,6 +1754,9 @@ def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
     an existing player, or someone new. Only after the user confirms a person is
     new, call again listing that name in both player_names and new_players. Never
     fill in new_players without the user's confirmation.
+
+    Set test_game to true only if the user says this is a test game. Statistics leave test
+    games out. set_test_game can change this later.
     """
     conn = None
     try:
@@ -1736,8 +1804,8 @@ def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
             cur.execute("SELECT game_id FROM games WHERE game_id LIKE 'G-%%' ORDER BY CAST(SUBSTRING(game_id FROM 3) AS INTEGER) DESC LIMIT 1;")
             row = cur.fetchone()
             new_game_id = f"G-{int(row[0].split('-')[1]) + 1}" if row else "G-100"
-            cur.execute("INSERT INTO games (game_id, expansion_set, notes, uses_platinum_colony) VALUES (%s, %s, %s, %s);",
-                        (new_game_id, expansion_set, notes, uses_platinum_colony))
+            cur.execute("INSERT INTO games (game_id, expansion_set, notes, uses_platinum_colony, is_test) VALUES (%s, %s, %s, %s, %s);",
+                        (new_game_id, expansion_set, notes, uses_platinum_colony, test_game))
             for player_id, name in to_register:
                 cur.execute("INSERT INTO players (player_id, first_name) VALUES (%s, %s);", (player_id, name))
             for seat, player_id in enumerate(roster, start=1):
@@ -1746,7 +1814,7 @@ def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
         conn.commit()
         registered = f" Registered new player(s): {', '.join(name for _, name in to_register)}." if to_register else ""
         return (f"Successfully started game {new_game_id}. Turn order: {', '.join(roster.values())}. "
-                f"{describe_platinum_colony(uses_platinum_colony)}{registered}")
+                f"{describe_platinum_colony(uses_platinum_colony)}{f' {TEST_GAME_TEXT}' if test_game else ''}{registered}")
     except Exception as e:
         if conn is not None:
             conn.rollback()
@@ -1971,6 +2039,44 @@ def set_platinum_colony(game_id: str, uses_platinum_colony: bool) -> str:
         return f"Error: {e}"
     finally:
         conn.close()
+
+@mcp.tool()
+def set_test_game(game_ids: list[str], is_test: bool) -> str:
+    """Marks existing games as test games, or with is_test false, as normal games again.
+
+    Statistics leave test games out; tools about one game still work normally. Only use this for
+    games the user has named: never decide from the notes that a game is a test. All the games are
+    changed together. If any ID is not found, nothing is changed.
+    """
+    conn = None
+    try:
+        ids = list(dict.fromkeys(game_id.strip() for game_id in game_ids))
+        if not ids or not all(ids):
+            raise ValueError("Give at least one game ID, and no blank ones.")
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT game_id, is_test FROM games WHERE game_id = ANY(%s) ORDER BY game_id FOR UPDATE;", (ids,))
+            current = dict(cur.fetchall())
+            missing = [game_id for game_id in ids if game_id not in current]
+            if missing:
+                raise ValueError(f"Not found: {', '.join(missing)}.")
+            changed = [game_id for game_id in ids if current[game_id] != is_test]
+            if changed:
+                cur.execute("UPDATE games SET is_test = %s WHERE game_id = ANY(%s);", (is_test, changed))
+        conn.commit()
+        kind = "test" if is_test else "normal"
+        already = [game_id for game_id in ids if game_id not in changed]
+        lines = [f"Marked {len(changed)} game(s) as {kind} games: {', '.join(changed)}."] if changed else []
+        if already:
+            lines.append(f"Already {kind} games: {', '.join(already)}.")
+        return "\n".join(lines)
+    except Exception as e:
+        if conn is not None:
+            conn.rollback()
+        return f"No changes made: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
 
 @mcp.tool()
 def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, hand: dict[str, int],
@@ -2394,8 +2500,9 @@ def finish_game(game_id: str, winner_identifier: str | None,
 def add_game_note(game_id: str, note: str) -> str:
     """Appends a game note, e.g. 'Turns 1-2 observed; Turns 3-10 simulated'.
 
-    Notes label context only; simulated events are NOT automatically excluded
-    from statistics. Do not replace existing notes or invent provenance.
+    Notes label context only and do not affect statistics. To leave a whole game out of
+    statistics, the user can have it marked with set_test_game. Do not replace existing
+    notes or invent provenance.
     """
     if not note.strip():
         return "No changes made: note must not be blank."
@@ -2409,7 +2516,7 @@ def add_game_note(game_id: str, note: str) -> str:
             if cur.rowcount != 1:
                 raise ValueError(f"Game {game_id} was not found.")
         conn.commit()
-        return f"Added note to {game_id}. Simulated events remain included in statistics."
+        return f"Added note to {game_id}. Notes do not affect statistics; only marking a test game with set_test_game does."
     except Exception as e:
         conn.rollback()
         return f"Failed to add note: {e}"
@@ -2419,21 +2526,23 @@ def add_game_note(game_id: str, note: str) -> str:
 
 @mcp.tool()
 def get_game_notes(game_id: str) -> str:
-    """Retrieves whether a game uses Platinum and Colony, which piles its Traits are on, and its context notes.
+    """Retrieves whether a game is a test game, whether it uses Platinum and Colony, which piles its Traits
+    are on, and its context notes.
 
     Notes include any simulation labels. Consult before interpreting a game's history; absence of a simulation note
-    does not prove events were observed. Notes do not filter statistics.
+    does not prove events were observed. Notes do not affect statistics, but statistics leave test games out.
     """
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT notes, uses_platinum_colony FROM games WHERE game_id = %s;", (game_id,))
+            cur.execute("SELECT notes, uses_platinum_colony, is_test FROM games WHERE game_id = %s;", (game_id,))
             row = cur.fetchone()
             traits = find_trait_piles(cur, game_id) if row else {}
         if not row:
             return f"Game {game_id} was not found."
         piles = "".join(f"\n{trait} is on {pile or 'a pile that was not recorded'}." for trait, pile in traits.items())
-        return f"{describe_platinum_colony(row[1])}{piles}\n{row[0] or 'No notes recorded.'}"
+        test = f"{TEST_GAME_TEXT}\n" if row[2] else ""
+        return f"{test}{describe_platinum_colony(row[1])}{piles}\n{row[0] or 'No notes recorded.'}"
     finally:
         conn.close()
 

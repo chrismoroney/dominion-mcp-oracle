@@ -391,12 +391,19 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn("because of Alice's or Bob's Corsair", call('get_turn_log', 'G-1', 1))
         self.assertIn('because of Corsair', call('get_turn_log', 'G-1', 3))
         shared = "  - opponents, from this or another player's copy: TRASH 1x Gold in 1 game"
-        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:], ['Corsair:', shared])
-        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:], ['Corsair:', '  - opponents: TRASH 1x Gold in 1 game', shared])
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:-1], ['Corsair:', shared])
+        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:-1], ['Corsair:', '  - opponents: TRASH 1x Gold in 1 game', shared])
         self.assertNotIn('this or another', call('get_card_effects', 'Carol'))
+        self.run_sql('UPDATE games SET is_test = TRUE')
+        for player in ('Alice', 'Bob'):  # for Alice, this shared hit is all there is
+            self.assertEqual(call('get_card_effects', player),
+                             'No events with a recorded cause found for '
+                             f"{'P001' if player == 'Alice' else 'P002'}.\nTest games left out: 1.")
+            self.assertIn(shared + '\nTest games included: 1.', call('get_card_effects', player, include_test_games=True))
+        self.run_sql('UPDATE games SET is_test = FALSE')
         event = self.run_sql("SELECT event_id FROM gameevents WHERE action_type = 'TRASH' ORDER BY 1")[0][0]
         call('set_attack_owner', 'G-1', event, 'Alice')
-        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:], ['Corsair:', '  - opponents: TRASH 1x Gold in 1 game'])
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:-1], ['Corsair:', '  - opponents: TRASH 1x Gold in 1 game'])
 
     def test_blockade_owner_follows_the_card_set_aside(self):
         self.attackers()
@@ -452,7 +459,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.owners(), ['P003', None, None])
         self.assertIn("GAIN: 1x Curse (from supply, because of Carol's Blockade)", call('get_turn_log', 'G-1', 1))
         self.assertIn("  - self, from Carol's copy: GAIN 1x Curse", call('get_card_effects', 'Alice'))
-        self.assertEqual(call('get_card_effects', 'Carol').split('\n')[1:], ['Blockade:', '  - opponents: GAIN 1x Curse in 1 game'])
+        self.assertEqual(call('get_card_effects', 'Carol').split('\n')[1:-1], ['Blockade:', '  - opponents: GAIN 1x Curse in 1 game'])
         self.assertIn('No events', call('get_card_effects', 'Bob'))
 
     def test_attack_owner_can_be_corrected(self):
@@ -478,9 +485,9 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('No events', call('get_card_effects', 'Alice'))
         self.event('Bob', 'DISCARD', 'Copper', active_player='Alice', cause='Cutthroat')
         self.event('Bob', 'GAIN', 'Curse', active_player='Alice', cause='Siren')
-        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:], [
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:-1], [
             'Cutthroat:', '  - opponents: DISCARD 1x Copper in 1 game', 'Siren:', '  - opponents: GAIN 1x Curse in 1 game'])
-        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:], [
+        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:-1], [
             'Cursed (Trait):', '  - self: GAIN 1x Sword in 1 game', 'Cutthroat:', '  - self: GAIN 1x Sword in 1 game',
             'Doubloons:', '  - self: GAIN 1x Gold in 1 game', 'Search:', '  - self: GAIN 1x Sword in 1 game',
             '  - self: TRASH 1x Search in 1 game', 'Siren:', '  - self: TRASH 1x Smithy in 1 game'])
@@ -649,6 +656,65 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('over 2 shared finished game(s)', result)
         self.assertIn('P001 finished ahead: 1 of 2 (50%)', result)
         self.assertIn('Average score: P001 20.0 VP, P002 20.0 VP', result)
+
+    def test_existing_games_are_not_tests(self):
+        self.run_sql('ALTER TABLE games DROP COLUMN is_test')
+        self.run_sql("UPDATE games SET notes = 'Test game, simulated'")
+        self.run_sql(next(m for m in MIGRATIONS if m.name.startswith('009')).read_text())
+        self.assertEqual(self.run_sql('SELECT game_id, is_test FROM games'), [('G-1', False)])
+
+    def test_test_games_can_be_started_marked_and_unmarked(self):
+        def tests():
+            return [row[0] for row in self.run_sql('SELECT game_id FROM games WHERE is_test ORDER BY game_id')]
+        self.assertIn('started game G-2', call('start_smart_game', ['Alice', 'Bob'], False))
+        self.assertIn('This is a test game', call('start_smart_game', ['Alice', 'Bob'], False, test_game=True))
+        self.assertEqual(tests(), ['G-3'])
+        self.assertIn('Not found: G-9', call('set_test_game', ['G-1', 'G-9', 'G-2'], True))
+        self.assertIn('Not found: G-9', call('set_test_game', ['G-3', 'G-9'], False))
+        self.assertEqual(tests(), ['G-3'])
+        self.assertEqual(call('set_test_game', ['G-1', 'G-2', 'G-3'], True),
+                         'Marked 2 game(s) as test games: G-1, G-2.\nAlready test games: G-3.')
+        self.assertEqual(tests(), ['G-1', 'G-2', 'G-3'])
+        self.assertIn('Marked 2', call('set_test_game', ['G-1', 'G-3'], False))
+        self.assertEqual(tests(), ['G-2'])
+        self.assertIn('This is a test game', call('get_game_notes', 'G-2'))
+        self.assertNotIn('test game', call('get_game_notes', 'G-1'))
+
+    def test_statistics_leave_out_test_games(self):
+        self.new_game('G-2')
+        self.new_game('G-3')  # a test game with nothing recorded is not one a report left out
+        for game in ('G-1', 'G-2'):
+            self.event('Alice', 'BUY', 'Witch', game=game)
+            self.event('Alice', 'BUY', 'Gold', quantity=5, game=game)
+            self.event('Bob', 'GAIN', 'Curse', active_player='Alice', cause='Witch', game=game)
+            self.event('Alice', 'PLAY', 'Smithy', cause='Throne Room', quantity=2, game=game)
+        self.finish(), self.finish((10, 20), (2, 1), 'Bob', game='G-2')
+        self.assertIn('Marked 2', call('set_test_game', ['G-2', 'G-3'], True))
+        reports = (  # tool, arguments, text without the test game, text with it
+            ('get_player_stats', ('Alice',), '- Games Played: 1\n- Wins: 1 (100.0% Win Rate)\n- Avg Score: 30.0 VP',
+             '- Games Played: 2\n- Wins: 1 (50.0% Win Rate)\n- Avg Score: 20.0 VP'),
+            ('get_favorite_cards', ('Alice',), 'Witch: bought in 1 of 1', 'Witch: bought in 2 of 2'),
+            ('get_card_win_rates', (), 'Witch: won 1 of 1', 'Witch: won 1 of 2'),
+            ('get_head_to_head', ('Alice', 'Bob'), 'over 1 shared', 'over 2 shared'),
+            ('get_player_strategy', ('Alice',), 'over 1 finished', 'over 2 finished'),
+            ('get_card_effects', ('Alice',), 'GAIN 1x Curse in 1 game', 'GAIN 2x Curse in 2 games'),
+            ('get_repeated_cards', (), 'Smithy 1x in 1 game', 'Smithy 2x in 2 games'))
+        for tool, args, without, included in reports:
+            with self.subTest(tool=tool):
+                result = call(tool, *args)
+                self.assertIn(without, result)
+                self.assertTrue(result.endswith('\nTest games left out: 1.'), result)
+                result = call(tool, *args, include_test_games=True)
+                self.assertIn(included, result)
+                self.assertTrue(result.endswith('\nTest games included: 1.'), result)
+        call('set_test_game', ['G-1'], True)
+        for tool, args, *_ in reports:  # still said when only test games are left
+            with self.subTest(tool=tool):
+                result = call(tool, *args)
+                self.assertTrue(result.startswith('No '), result)
+                self.assertTrue(result.endswith('\nTest games left out: 2.'), result)
+        self.assertIn('BUY: 1x Witch', call('get_turn_log', 'G-2', 1))
+        self.assertIn('Successfully', self.event('Bob', 'BUY', 'Silver', game='G-3'))
 
     def test_repeated_cards(self):
         self.add_cards('Tiara', 'Flagship', 'Vassal')
@@ -843,7 +909,7 @@ class DatabaseTests(unittest.TestCase):
 
     def available(self, player):
         with oracle.get_db_connection() as conn, conn.cursor() as cur:
-            return {row['name']: row['available'] for row in oracle.kingdom_card_history(cur, player, False)}
+            return {row['name']: row['available'] for row in oracle.kingdom_card_history(cur, player, False, False)[0]}
 
     def test_divine_wind_piles_out_briefly_are_left_out(self):
         # Alice had the new piles on turns 7 to 10, and Bob on turns 6 to 10.

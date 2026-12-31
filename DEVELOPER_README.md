@@ -40,8 +40,8 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
   participant, keyed by name, alias or ID. Repeating the same call updates existing
   records rather than creating duplicates. See "Turns, ties and final decks".
 - `add_game_note(game_id, note)` appends context without replacing previous notes.
-- `get_game_notes(game_id)` retrieves that context. Notes can identify simulated
-  turns, but do not exclude them from statistics.
+- `get_game_notes(game_id)` retrieves that context, and says if it is a test game. Notes can
+  identify simulated turns, but do not affect statistics. To leave a game out, see "Test games".
 - `log_complete_turn(..., auto_cleanup=False)` disables inferred cleanup for complex
   turns. Record actual cleanup, trash, gain, reveal and discard events separately
   with `log_game_event`. This option does not affect treasure plays or reconstruct
@@ -50,8 +50,8 @@ after changing `mcp/mcp_oracle.py` so it reloads the tool definitions.
   (`{"Copper": 0}`) to report that none were played. If no Treasure is listed, it infers
   the fewest needed to pay for the buys and returns a warning, since that can undercount.
   Any Treasure with a fixed value can be guessed, including Platinum, but not variable ones like Bank.
-- `get_player_stats` now counts only games with a recorded placement. Simulated games
-  with recorded placements remain included. Turn logs list events in recorded order.
+- `get_player_stats` now counts only games with a recorded placement, and leaves out test
+  games. Turn logs list events in recorded order.
 
 ### Example requests after restarting Claude
 
@@ -90,7 +90,7 @@ only needs the migrations it does not have yet.
 ## Analytics tools
 
 These only read the database. They use finished games (those with results from
-`finish_game`), and simulated games count like any other.
+`finish_game`), and leave out test games unless `include_test_games=True`.
 
 - `get_favorite_cards(player_identifier, limit, include_unfinished)`: Kingdom cards ranked
   by how often the player buys them when available. Cards seen in few games rank lower.
@@ -109,6 +109,30 @@ These only read the database. They use finished games (those with results from
 
 Favorites and win rates need the Kingdom to be recorded with `set_kingdom_cards`, and skip
 players with no recorded buys in a game.
+
+## Test games
+
+These need `migrations/009_test_games.sql`, applied after 008 and before restarting Claude Desktop
+with the updated server (the previous server also works with it applied):
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/009_test_games.sql
+```
+
+`games.is_test` says whether a game is a test. It is false for every existing game: nothing is
+guessed from the notes, so mark the old test games yourself.
+
+- `start_smart_game` accepts an optional `test_game=True`.
+- `set_test_game(game_ids, is_test)` marks several existing games, or unmarks them with false. If any
+  ID is wrong, nothing is changed.
+- `get_player_stats`, `get_favorite_cards`, `get_card_win_rates`, `get_head_to_head`,
+  `get_player_strategy`, `get_card_effects` and `get_repeated_cards` leave test games out. The last line
+  of each report says how many, counting only those it would otherwise have used. Pass
+  `include_test_games=True` to count them.
+- Tools about one game, such as `get_turn_log`, work the same for test games. `get_game_notes` shows
+  that it is one.
+
+A game is counted or left out as a whole. Simulated turns in a game that is not marked still count.
 
 ## Ordered event recording
 
