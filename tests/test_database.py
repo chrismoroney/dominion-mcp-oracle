@@ -369,6 +369,73 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn('no opponent', call('log_ordered_events', 'G-1', 'Carol', 2, batch, repeat=True))
         self.assertEqual(self.owners(), [None, 'P001', None, 'P002', None, 'P002', None])
 
+    def test_shared_corsair_is_shown_for_both(self):
+        self.attackers('Moat', 'Lighthouse')
+        hit = dict(from_zone='IN_PLAY', cause='Corsair')
+        for turn in (1, 2, 3):
+            for owner in ('Alice', 'Bob'):
+                self.event(owner, 'PLAY', 'Corsair', turn=turn)
+                if (turn, owner) == (2, 'Alice'):
+                    self.event('Carol', 'REVEAL', 'Moat', turn=2, active_player='Alice')
+                self.event(owner, 'STAY_IN_PLAY', 'Corsair', turn=turn)
+            if turn == 1:
+                self.assertIn("shown as either's", self.event('Carol', 'TRASH', 'Gold', **hit))
+                self.assertIn('looks like a resend', self.event('Carol', 'TRASH', 'Gold', **hit))
+            elif turn == 2:
+                # Only Bob's affected her. Her Lighthouse then blocks both on turn 3.
+                self.assertIn("Saved as Bob (P002)'s", self.event('Carol', 'TRASH', 'Gold', turn=2, **hit))
+                self.assertIn('looks like a resend', self.event('Carol', 'TRASH', 'Gold', turn=2, **hit))
+                self.event('Carol', 'STAY_IN_PLAY', 'Lighthouse', turn=2)
+        self.assertIn('no opponent', self.event('Carol', 'TRASH', 'Silver', turn=3, **hit))
+        self.assertEqual(self.owners(), [None, 'P002', None])
+        self.assertIn("because of Alice's or Bob's Corsair", call('get_turn_log', 'G-1', 1))
+        self.assertIn('because of Corsair', call('get_turn_log', 'G-1', 3))
+        shared = "  - opponents, from this or another player's copy: TRASH 1x Gold in 1 game"
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:], ['Corsair:', shared])
+        self.assertEqual(call('get_card_effects', 'Bob').split('\n')[1:], ['Corsair:', '  - opponents: TRASH 1x Gold in 1 game', shared])
+        self.assertNotIn('this or another', call('get_card_effects', 'Carol'))
+        event = self.run_sql("SELECT event_id FROM gameevents WHERE action_type = 'TRASH' ORDER BY 1")[0][0]
+        call('set_attack_owner', 'G-1', event, 'Alice')
+        self.assertEqual(call('get_card_effects', 'Alice').split('\n')[1:], ['Corsair:', '  - opponents: TRASH 1x Gold in 1 game'])
+
+    def test_blockade_owner_follows_the_card_set_aside(self):
+        self.attackers()
+        def curses(alice, bob, *events, separately=False):
+            """Owners of Carol's Curses when Alice's and Bob's Blockades set these cards aside (None: not recorded)."""
+            self.run_sql('DELETE FROM gameevents')
+            for owner, card in (('Alice', alice), ('Bob', bob)):
+                if card:
+                    self.event(owner, 'GAIN', card, to_zone='SET_ASIDE', cause='Blockade')
+                self.event(owner, 'STAY_IN_PLAY', 'Blockade')
+            batch = [oracle.RecordedEvent(action_type='GAIN' if card == 'Curse' else 'BUY', card_identifier=card, quantity=quantity,
+                                          cause='Blockade' if card == 'Curse' else None) for card, quantity in events]
+            for part in ([[event] for event in batch] if separately else [batch]):
+                self.last = call('log_ordered_events', 'G-1', 'Carol', 1, part, repeat=True)
+                self.assertNotIn('Failed', self.last)
+            return [row[0] for row in self.run_sql("SELECT cause_player_id FROM gameevents WHERE player_id = 'P003' "
+                                                   "AND cause_card_id IS NOT NULL ORDER BY event_id")]
+        curse = ('Curse', 1)
+        for separately in (False, True):
+            self.assertEqual(curses('Silver', 'Smithy', ('Smithy', 1), curse, separately=separately), ['P002'])
+            self.assertIn('going by the cards the Blockades set aside', self.last)
+            self.assertEqual(curses('Silver', 'Smithy', ('Smithy', 1), curse, ('Silver', 1), curse, separately=separately), ['P002', 'P001'])
+            self.assertEqual(sorted(curses('Silver', 'Smithy', ('Smithy', 1), ('Silver', 1), curse, curse)), ['P001', 'P002'])
+            # Both set aside a Silver: one Curse each, but a single Curse can be either's.
+            self.assertEqual(curses('Silver', 'Silver', ('Silver', 1), curse, curse, separately=separately), ['P001', 'P002'])
+            self.assertEqual(curses('Silver', 'Silver', ('Silver', 1), curse, separately=separately), [None])
+            self.assertIn("because of Alice's or Bob's Blockade", call('get_turn_log', 'G-1', 1))
+            self.assertEqual(curses('Silver', 'Silver', ('Silver', 1), ('Curse', 2), separately=separately), ['P001', 'P002'])
+            self.assertEqual(curses('Silver', 'Smithy', ('Silver', 2), ('Curse', 2), separately=separately), ['P001', 'P001'])
+        # Two Silvers give each of them one Curse per Silver; if the Curses run out, the last one is unclear.
+        silver = ('Silver', 1)
+        self.assertEqual(curses('Silver', 'Silver', silver, curse, curse, silver, curse, curse), ['P001', 'P002'] * 2)
+        self.assertEqual(curses('Silver', 'Silver', silver, curse, curse, silver, curse), ['P001', 'P002', None])
+        self.assertEqual(curses('Silver', None, ('Silver', 1), curse), ['P001'])
+        self.assertEqual(curses('Silver', None, ('Smithy', 1), curse), ['P002'])
+        self.assertEqual(curses('Silver', 'Smithy', curse), [None])  # what she gained is not recorded
+        # One Curse for two different gains: the gain right before it decides, otherwise it is unclear.
+        self.assertEqual(curses('Silver', 'Smithy', ('Silver', 1), ('Smithy', 1), curse), ['P002'])
+
     def test_reported_attack_owner(self):
         self.attackers('Watchtower')
         curse = dict(from_zone='SUPPLY', cause='Blockade')
