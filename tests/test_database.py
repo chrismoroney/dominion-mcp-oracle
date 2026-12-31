@@ -909,7 +909,7 @@ class DatabaseTests(unittest.TestCase):
 
     def available(self, player):
         with oracle.get_db_connection() as conn, conn.cursor() as cur:
-            return {row['name']: row['available'] for row in oracle.kingdom_card_history(cur, player, False)}
+            return {row['name']: row['available'] for row in oracle.kingdom_card_history(cur, player, False, False)[0]}
 
     def test_divine_wind_piles_out_briefly_are_left_out(self):
         # Alice had the new piles on turns 7 to 10, and Bob on turns 6 to 10.
