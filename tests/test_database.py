@@ -184,7 +184,7 @@ class DatabaseTests(unittest.TestCase):
         self.event('Alice', 'BUY', 'Journey')
         self.event('Alice', 'STAY_IN_PLAY', 'Wharf')
         self.assertIn('shows this extra turn', call('log_starting_hand', 'G-1', 'Alice', 1, {}, extra_turn=1))
-        missing = 'Nothing recorded for the extra turn (from Journey or Outpost) of '
+        missing = 'Nothing recorded for the extra turn (from Journey, Mission or Outpost) of '
         self.assertNotIn('Nothing recorded', call('get_turn_log', 'G-1', 1))  # it may still be going on
         self.event('Bob', 'PLAY', 'Outpost')
         self.assertIn(missing + 'Alice (P001):', call('get_turn_log', 'G-1', 1))
@@ -1053,13 +1053,14 @@ class DatabaseTests(unittest.TestCase):
         known = {row[0] for row in self.run_sql('SELECT name FROM cards')}
         self.add_cards(*(card for card in cards if card not in known), *(f'Filler {n}' for n in range(10 - len(cards))))
         for name, kind in landscapes.items():
-            self.add_cards(name, rules_text=kind)
+            if name not in known:
+                self.add_cards(name, rules_text=kind)
         self.assertIn('Successfully', call('set_kingdom_cards', 'G-1', [
             *cards, *(f'Filler {n}' for n in range(10 - len(cards))), *landscapes], replace=True))
 
     def turn(self, player, number, *events, **kwargs):
-        """Records (action, card, quantity, from_zone, cause, to_zone) events, of which the last four are optional."""
-        fields = ('action_type', 'card_identifier', 'quantity', 'from_zone', 'cause', 'to_zone')
+        """Records (action, card, quantity, from_zone, cause, to_zone, cause_player, token) events; all but the first two are optional."""
+        fields = ('action_type', 'card_identifier', 'quantity', 'from_zone', 'cause', 'to_zone', 'cause_player', 'token')
         batch = [oracle.RecordedEvent(**{'quantity': 1, **dict(zip(fields, event))}) for event in events]
         self.assertIn('Recorded', call('log_ordered_events', 'G-1', player, number, batch, **kwargs))
 
@@ -1070,6 +1071,150 @@ class DatabaseTests(unittest.TestCase):
         for heading in (oracle.LIKELY, oracle.WORTH_CHECKING, oracle.UNCLEAR):
             self.assertNotIn(heading, result)
         self.assertEqual(self.run_sql('SELECT * FROM gameevents ORDER BY event_id'), before)
+
+    def test_adventures_cards_are_registered(self):
+        count = lambda where: self.run_sql(f"SELECT COUNT(*) FROM cards WHERE expansion = 'Adventures' AND {where}")[0][0]
+        self.assertEqual([count(f"rules_text = '{kind}'") for kind in ('Kingdom Card', 'Event', 'Traveller')], [30, 20, 8])
+        named = {row[0] for row in self.run_sql("SELECT name FROM cards WHERE expansion = 'Adventures'")}
+        for names in (oracle.RESERVE_CARDS, oracle.TOKEN_GIVERS, oracle.JOURNEY_CARDS, ('Haunted Woods', 'Swamp Hag', 'Mission')):
+            self.assertLessEqual(set(names), named)
+
+    def reserve(self, card):
+        """Plays a Reserve card from hand, which puts it on the Tavern mat."""
+        return ('PLAY', card, 1, 'HAND'), ('SET_ASIDE', card, 1, 'IN_PLAY', card)
+
+    def test_reserve_cards_are_called_from_the_tavern_mat(self):
+        self.ten_piles('Guide', 'Distant Lands', 'Miser', 'Wine Merchant')
+        self.turn('Alice', 1, ('BUY', 'Guide'), ('BUY', 'Distant Lands', 2), ('BUY', 'Miser'), ('BUY', 'Wine Merchant'))
+        self.turn('Bob', 1, ('PLAY', 'Copper'))
+        self.turn('Alice', 2, *self.reserve('Guide'), ('DRAW', 'Distant Lands', 1, 'DECK', 'Guide'), *self.reserve('Distant Lands'),
+                  ('PLAY', 'Miser'), ('SET_ASIDE', 'Copper', 1, 'HAND', 'Miser'), *self.reserve('Wine Merchant'),
+                  ('DISCARD', 'Wine Merchant', 1, 'SET_ASIDE', 'Wine Merchant'))
+        self.turn('Bob', 2, ('PLAY', 'Copper'))
+        self.assertIn('Alice (P001): Tavern mat: 1x Copper, 1x Distant Lands, 1x Guide.', call('get_mats_and_tokens', 'G-1'))
+        self.turn('Alice', 3, ('CALL', 'Guide'), ('DISCARD', 'Copper', 5, 'HAND', 'Guide'), ('DRAW', 'Estate', 5, 'DECK', 'Guide'))
+        self.turn('Bob', 3, ('PLAY', 'Copper'))
+        result = call('get_mats_and_tokens', 'G-1')
+        self.assertIn('Alice (P001): Tavern mat: 1x Copper, 1x Distant Lands. Tokens: none on piles.', result)
+        self.assertIn('Bob (P002): Tavern mat: empty.', result)
+        self.assert_no_findings()
+        # Only the Distant Lands on the mat is worth 4.
+        self.assertNotIn('WARNING', self.finish((7, 3)))
+        self.assertIn('Distant Lands recorded on the Tavern mat adds 4', self.finish((11, 3)))
+        # Called again, although it never went back to the mat.
+        self.assertIn('NOTE: more Guide called', self.event('Alice', 'CALL', 'Guide', 4, correction=True))
+        self.assertIn('1 more Guide called than recorded', call('check_game', 'G-1'))
+
+    def test_exchange_is_not_a_gain(self):
+        self.ten_piles('Page')
+        self.turn('Alice', 1, ('BUY', 'Page'))
+        self.turn('Bob', 1, ('PLAY', 'Copper'))
+        batch = [oracle.RecordedEvent(action_type='EXCHANGE', card_identifier='Treasure Hunter', quantity=1)]
+        self.assertIn('two events in one', call('log_ordered_events', 'G-1', 'Alice', 2, batch))
+        self.assertIn('two events in one', self.event('Alice', 'EXCHANGE', 'Treasure Hunter', 2))
+        self.assertIn('Not Kingdom cards: Warrior', call('set_kingdom_cards', 'G-1', ['Warrior']))
+        self.turn('Alice', 2, ('PLAY', 'Page', 1, 'HAND'), ('RETURN', 'Page', 1, 'IN_PLAY', 'Page'),
+                  ('EXCHANGE', 'Treasure Hunter', 1, 'NON_SUPPLY', 'Page'))
+        self.turn('Bob', 2, ('PLAY', 'Copper'))
+        self.turn('Alice', 3, ('PLAY', 'Treasure Hunter', 1, 'HAND'))
+        self.turn('Bob', 3, ('PLAY', 'Copper'))
+        self.assert_no_findings()
+        result = self.finish((3, 3), (1, 1), None, turns_taken={'Alice': 3, 'Bob': 3})
+        self.assertIn('1 Treasure Hunter', result)
+        self.assertNotIn('Page', result)
+        strategy = call('get_player_strategy', 'Alice')
+        self.assertIn('Added 1 Actions', strategy)
+        self.assertNotIn('Treasure Hunter', strategy)
+
+    def test_tokens(self):
+        self.ten_piles('Smithy', 'Relic', 'Ranger', Pathfinding='Event')
+        self.turn('Alice', 1, ('BUY', 'Pathfinding'), ('TOKEN', 'Smithy', 1, None, 'Pathfinding'))
+        self.turn('Alice', 2, ('PLAY', 'Ranger', 3))
+        event = lambda card, cause, **more: call('log_game_event', 'G-1', 'Alice', 3, 'TOKEN', card, 1, cause=cause, **more)
+        self.assertIn('Say which token', event('Smithy', 'Teacher'))
+        self.assertIn('Unknown token', event('Smithy', 'Teacher', token='+2 Cards'))
+        self.assertIn('must be the pile', event('Pathfinding', None))
+        self.assertIn('only for the action type TOKEN', self.event('Alice', 'PLAY', 'Smithy', token='+1 Card'))
+        self.turn('Alice', 3, ('TOKEN', 'Smithy', 1, None, 'Teacher', None, None, '+1 Action'), ('TOKEN', 'Ranger', 1, None, 'Teacher', None, None, '+1 Card token'))
+        self.turn('Bob', 3, ('TOKEN', 'Relic', 1, None, 'Relic'), active_player='Alice')
+        self.assertEqual(self.run_sql('SELECT token FROM gameevents WHERE token IS NOT NULL ORDER BY event_id'),
+                         [('PLUS_CARD',), ('PLUS_ACTION',), ('PLUS_CARD',), ('MINUS_CARD',)])
+        log = call('get_turn_log', 'G-1', 3)
+        self.assertIn('TOKEN: +1 Action token on Smithy (because of Teacher)', log)
+        self.assertIn('TOKEN: -1 Card token (because of Relic)', log)
+        self.assertIn('Alice (P001): Tavern mat: empty. Tokens: +1 Card token on Ranger; +1 Action token on Smithy. '
+                      'Journey token: face down.', call('get_mats_and_tokens', 'G-1'))
+        self.assertIn('opponents: TOKEN 1x Relic', call('get_card_effects', 'Alice', 'Relic'))
+        with self.assertRaises(psycopg2.Error):
+            self.run_sql("UPDATE gameevents SET token = NULL")
+
+    def add_third_player(self):
+        self.run_sql("INSERT INTO players (player_id, first_name) VALUES ('P003', 'Cara')")
+        self.run_sql("INSERT INTO gameplayers (game_id, player_id, seat_order) VALUES ('G-1', 'P003', 3)")
+
+    def caras_owners(self):
+        return [row[0] for row in self.run_sql("""SELECT cause_player_id FROM gameevents WHERE player_id = 'P003'
+                                                  AND cause_card_id IS NOT NULL ORDER BY event_id""")]
+
+    def test_swamp_hags_each_give_their_own_curse(self):
+        self.add_third_player()
+        for player in ('Alice', 'Bob'):
+            self.turn(player, 1, ('PLAY', 'Swamp Hag'), ('STAY_IN_PLAY', 'Swamp Hag'))
+        self.turn('Cara', 1, ('BUY', 'Silver'), ('GAIN', 'Curse', 2, 'SUPPLY', 'Swamp Hag'), ('BUY', 'Copper'),
+                  ('GAIN', 'Curse', 2, 'SUPPLY', 'Swamp Hag'))
+        self.assertEqual(self.caras_owners(), ['P001', 'P002', 'P001', 'P002'])
+        self.assertIn('opponents: GAIN 2x Curse', call('get_card_effects', 'Alice', 'Swamp Hag'))
+        self.assertIn("self, from Bob's copy: GAIN 2x Curse", call('get_card_effects', 'Cara', 'Swamp Hag'))
+
+    def test_swamp_hag_with_too_few_curses_stays_open(self):
+        self.add_third_player()
+        for player in ('Alice', 'Bob'):
+            self.turn(player, 1, ('PLAY', 'Swamp Hag'), ('STAY_IN_PLAY', 'Swamp Hag'))
+        self.turn('Cara', 1, ('BUY', 'Silver'), ('GAIN', 'Curse', 1, 'SUPPLY', 'Swamp Hag'))
+        self.assertEqual(self.caras_owners(), [None])
+        self.assertIn("because of Alice's or Bob's Swamp Hag", call('get_turn_log', 'G-1', 1))
+
+    def test_haunted_woods_is_shared_and_champion_protects(self):
+        self.add_third_player()
+        for player in ('Alice', 'Bob'):
+            self.turn(player, 1, ('PLAY', 'Haunted Woods'), ('STAY_IN_PLAY', 'Haunted Woods'))
+        self.turn('Cara', 1, ('BUY', 'Silver'), ('TOPDECK', 'Estate', 2, 'HAND', 'Haunted Woods'))
+        self.assertIn("because of Alice's or Bob's Haunted Woods", call('get_turn_log', 'G-1', 1))
+        self.turn('Alice', 2, ('PLAY', 'Champion'), ('STAY_IN_PLAY', 'Champion'))
+        self.turn('Bob', 2, ('PLAY', 'Swamp Hag'), ('STAY_IN_PLAY', 'Swamp Hag'))
+        self.turn('Cara', 2, ('PLAY', 'Swamp Hag'), ('STAY_IN_PLAY', 'Swamp Hag'), ('STAY_IN_PLAY', 'Hireling'))
+        self.turn('Alice', 3, ('BUY', 'Silver'), ('GAIN', 'Curse', 1, 'SUPPLY', 'Swamp Hag'))
+        # Alice's Champion was out before both Swamp Hags, so the log cannot say how she was hurt.
+        self.assertEqual(self.run_sql("SELECT cause_player_id FROM gameevents WHERE player_id = 'P001' AND action_type = 'GAIN'"), [(None,)])
+
+    def test_mission_gives_an_extra_turn(self):
+        self.turn('Alice', 1, ('BUY', 'Mission'))
+        self.turn('Bob', 1, ('BUY', 'Mission'))
+        self.turn('Bob', 1, ('PLAY', 'Copper'), extra_turn=1)
+        self.turn('Alice', 2, ('BUY', 'Silver'))
+        self.assertIn('Nothing recorded for the extra turn (from Journey, Mission or Outpost) of Alice (P001):', call('get_turn_log', 'G-1', 1))
+
+    def test_inherited_estates_and_royal_carriage(self):
+        self.ten_piles('Caravan', 'Royal Carriage', 'Hireling', Inheritance='Event')
+        self.turn('Alice', 1, ('BUY', 'Inheritance'), ('TOKEN', 'Caravan', 1, None, 'Inheritance'), ('BUY', 'Royal Carriage'),
+                  ('BUY', 'Hireling'))
+        self.turn('Bob', 1, ('PLAY', 'Copper'))
+        self.turn('Alice', 2, *self.reserve('Royal Carriage'), ('PLAY', 'Estate', 1, 'HAND'),
+                  ('PLAY', 'Caravan', 1, 'SET_ASIDE', 'Inheritance'), ('STAY_IN_PLAY', 'Estate'))
+        self.turn('Bob', 2, ('PLAY', 'Copper'))
+        self.turn('Alice', 3, ('PLAY', 'Hireling', 1, 'HAND'), ('CALL', 'Royal Carriage'),
+                  ('PLAY', 'Hireling', 1, 'IN_PLAY', 'Royal Carriage'), ('STAY_IN_PLAY', 'Hireling'), ('STAY_IN_PLAY', 'Royal Carriage'))
+        self.turn('Bob', 3, ('PLAY', 'Copper'))
+        self.turn('Alice', 4, ('DRAW', 'Copper', 2, 'DECK', 'Hireling'), ('STAY_IN_PLAY', 'Hireling'), ('STAY_IN_PLAY', 'Royal Carriage'))
+        self.turn('Bob', 4, ('PLAY', 'Copper'))
+        self.turn('Alice', 5, ('DRAW', 'Copper', 2, 'DECK', 'Hireling'), ('STAY_IN_PLAY', 'Hireling'), ('STAY_IN_PLAY', 'Royal Carriage'))
+        self.turn('Bob', 5, ('PLAY', 'Copper'))
+        self.assertIn('Turn 3: 1x Estate', call('get_turn_log', 'G-1', 3))
+        self.assertIn('Turn 5: 1x Hireling, 1x Royal Carriage', call('get_turn_log', 'G-1', 5))
+        self.assertIn('Royal Carriage doubled 1 card: Hireling', call('get_repeated_cards', 'Alice'))
+        result = call('check_game', 'G-1')
+        for heading in (oracle.LIKELY, oracle.WORTH_CHECKING):
+            self.assertNotIn(heading + ':', result)
 
     def test_check_game_accepts_durations(self):
         self.ten_piles('Wharf', 'Blockade', 'Secluded Shrine')
@@ -1203,7 +1348,7 @@ class DatabaseTests(unittest.TestCase):
         self.turn('Alice', 3, ('PLAY', 'Throne Room'), ('PLAY', 'Smithy'), ('PLAY', 'Smithy'))
         result = call('check_game', 'G-1')
         self.assertIn('Nothing wrong was found', result)
-        self.assertIn('Turn 1, Alice (P001): nothing is recorded for the extra turn from Journey or Outpost', result)
+        self.assertIn('Turn 1, Alice (P001): nothing is recorded for the extra turn from Journey, Mission or Outpost', result)
         self.assertIn('may be a card played again, but no cause was recorded', result)
         self.assertIn('not found', call('check_game', 'G-9'))
 

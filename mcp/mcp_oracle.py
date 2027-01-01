@@ -91,7 +91,8 @@ def resolve_card_id(cur, card_identifier: str) -> str:
     return rows[0][0]
 
 ACTION_TYPES = ("PLAY", "DRAW", "BUY", "GAIN", "TRASH", "DISCARD", "REVEAL", "CLEANUP",
-                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "RECEIVE", "STAY_IN_PLAY", "VP_TOKEN")
+                "TOPDECK", "SET_ASIDE", "RETURN", "PASS", "RECEIVE", "STAY_IN_PLAY", "VP_TOKEN",
+                "CALL", "EXCHANGE", "TOKEN")
 
 def normalize_action(action_type: str) -> str:
     """Returns the canonical action type, or raises with a suggestion for a likely typo."""
@@ -103,8 +104,8 @@ def normalize_action(action_type: str) -> str:
     raise ValueError(f"Unknown action type '{action_type}'.{hint} Use one of: {', '.join(ACTION_TYPES)}.")
 
 # These only ever affect their owner, sometimes on another player's turn.
-OWN_EFFECT_CARDS = ("Abundance", "Buried Treasure", "Cage", "Diplomat", "Doubloons", "Gondola", "Jewelled Egg", "Mapmaker",
-                    "Moat", "Monkey", "Pirate", "Search", "Secluded Shrine", "Shield", "Stowaway", "Watchtower",
+OWN_EFFECT_CARDS = ("Abundance", "Buried Treasure", "Cage", "Caravan Guard", "Diplomat", "Doubloons", "Duplicate", "Gondola",
+                    "Jewelled Egg", "Mapmaker", "Moat", "Monkey", "Pirate", "Search", "Secluded Shrine", "Shield", "Stowaway", "Watchtower",
                     "Wealthy Village")
 
 # Whether an event belongs to the player it happened to, whoever's turn it was. Takes OWN_EFFECT_CARDS.
@@ -117,20 +118,49 @@ OWN_EFFECT_SQL = """(cause.name = ANY(%s) OR cause.rules_text IN ('Prophecy', 'T
 OPPONENT_CHOICE_CARDS = ("Bishop",)
 
 # These hurt opponents later, usually on the opponents' own turns, so whose card it was is saved separately.
-# Corsair trashes a Silver or Gold they play; Blockade gives them a Curse; Frigate makes them discard after an Action.
-LASTING_ATTACKS = {"Corsair": "TRASH", "Blockade": "GAIN", "Frigate": "DISCARD"}
+# Corsair trashes a Silver or Gold they play; Blockade gives them a Curse; Frigate makes them discard after an Action;
+# when they buy a card, Swamp Hag gives them a Curse and Haunted Woods puts their hand on their deck.
+LASTING_ATTACKS = {"Corsair": "TRASH", "Blockade": "GAIN", "Frigate": "DISCARD", "Haunted Woods": "TOPDECK",
+                   "Swamp Hag": "GAIN"}
+LASTING_ATTACK_NAMES = "Corsair, Blockade, Frigate, Haunted Woods or Swamp Hag"
+# Each of these in play gives its own Curse, so the owners can be told apart even when several players have one.
+CURSING_ATTACKS = ("Blockade", "Swamp Hag")
+
+# Extra turns come from these, with the action that gives one.
+EXTRA_TURN_GIVERS = (("Journey", "BUY"), ("Mission", "BUY"), ("Outpost", "PLAY"))
 
 # How many plays with this cause make up one repeated card. Flagship and Daimyo repeat a card
 # that was already played normally, so only the second play has them as its cause.
-REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "King's Cache": 3, "Tiara": 2, "Practice": 2, "Flagship": 1, "Daimyo": 1}
+REPEAT_CARDS = {"Throne Room": 2, "King's Court": 3, "King's Cache": 3, "Tiara": 2, "Practice": 2, "Disciple": 2,
+                "Flagship": 1, "Daimyo": 1, "Royal Carriage": 1}
+REPLAY_ONLY = tuple(name for name, plays in REPEAT_CARDS.items() if plays == 1)
+
+# Adventures. Reserve cards go to their owner's Tavern mat when played, and most are called from it later.
+RESERVE_CARDS = ("Coin of the Realm", "Distant Lands", "Duplicate", "Guide", "Ratcatcher", "Royal Carriage", "Teacher",
+                 "Transmogrify", "Wine Merchant")
+DISTANT_LANDS_VP = 4  # each, only on the Tavern mat
+
+# Tokens as stored in gameevents.token, with what they are called. Each player has one of each.
+TOKENS = {"PLUS_CARD": "+1 Card token", "PLUS_ACTION": "+1 Action token", "PLUS_BUY": "+1 Buy token",
+          "PLUS_COIN": "+$1 token", "CHEAPER": "-$2 cost token", "TRASHING": "Trashing token", "ESTATE": "Estate token",
+          "MINUS_CARD": "-1 Card token", "MINUS_COIN": "-$1 token"}
+TOKEN_ALIASES = {"+1_CARD": "PLUS_CARD", "+1_ACTION": "PLUS_ACTION", "+1_BUY": "PLUS_BUY", "+1_COIN": "PLUS_COIN",
+                 "+$1": "PLUS_COIN", "-$2": "CHEAPER", "-2_COST": "CHEAPER", "-$2_COST": "CHEAPER", "-1_CARD": "MINUS_CARD",
+                 "-$1": "MINUS_COIN", "-1_COIN": "MINUS_COIN"}
+PLAYER_TOKENS = ("MINUS_CARD", "MINUS_COIN")  # taken by a player; the others go on a pile
+# What each of these does with a token. Teacher moves one of four, so that has to be said.
+TOKEN_GIVERS = {"Pathfinding": "PLUS_CARD", "Lost Arts": "PLUS_ACTION", "Seaway": "PLUS_BUY", "Training": "PLUS_COIN",
+                "Ferry": "CHEAPER", "Plan": "TRASHING", "Inheritance": "ESTATE", "Borrow": "MINUS_CARD",
+                "Raid": "MINUS_CARD", "Relic": "MINUS_CARD", "Ball": "MINUS_COIN", "Bridge Troll": "MINUS_COIN"}
+JOURNEY_CARDS = ("Giant", "Pilgrimage", "Ranger")  # each turns the Journey token over, which starts face up
 
 # Omens remove a Sun token from the game's Prophecy each time they are played.
 OMENS = ("Kitsune", "Mountain Shrine", "Poet", "River Shrine", "Rustic Village", "Tea House")
 SUN_TOKENS = {2: 5, 3: 8, 4: 10, 5: 12, 6: 13}  # by number of players
 
-# Sun tokens removed by event e, a play of an Omen. The Reckless Trait makes players follow a card's
-# instructions twice, so an Omen from that pile removes two each time.
-SUN_REMOVED_SQL = """e.quantity * CASE WHEN EXISTS (
+# How many times the instructions of event e's card were followed, e.g. the Sun tokens removed by a play of an
+# Omen. The Reckless Trait makes players follow a card twice, so an Omen from that pile removes two each time.
+FOLLOWED_SQL = """e.quantity * CASE WHEN EXISTS (
     SELECT 1 FROM gamekingdomcards tk JOIN cards trait ON trait.card_id = tk.card_id
     WHERE tk.game_id = e.game_id AND tk.trait_pile_card_id = e.card_id AND trait.name = 'Reckless') THEN 2 ELSE 1 END"""
 
@@ -163,6 +193,37 @@ def refuse_one_sided_pass(actions, correction: bool) -> None:
     if not correction and any(action in ("PASS", "RECEIVE") for action in actions):
         raise ValueError("Use log_masquerade for passed cards, so that both the giver and the receiver are recorded. "
                          "Only to repair one side of a recorded pass, call again with correction=True.")
+
+def refuse_unpaired_exchange(events: list[tuple[str, int]], correction: bool) -> None:
+    """An exchange without the card that went back would leave that card in the player's deck. Takes (action, quantity)."""
+    given, taken = (sum(quantity for action, quantity in events if action == kind) for kind in ("RETURN", "EXCHANGE"))
+    if not correction and given < taken:
+        raise ValueError("An exchange is two events in one log_ordered_events call: RETURN of the old card from IN_PLAY, then "
+                         "EXCHANGE of the new card from NON_SUPPLY, both with the old card as the cause. Only to add the "
+                         "missing half of a recorded exchange, call again with correction=True.")
+
+def find_token(cur, action: str, card_id: str, cause_id: str | None, token: str | None) -> str | None:
+    """Which token a TOKEN event is about, worked out from its cause if it was not given. None for other events."""
+    if action != "TOKEN":
+        if token:
+            raise ValueError("token is only for the action type TOKEN.")
+        return None
+    cur.execute("SELECT card_id, name, rules_text FROM cards WHERE card_id = ANY(%s);", ([card_id, cause_id or card_id],))
+    cards = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    card, kind = cards[card_id]
+    giver = cards[cause_id][0] if cause_id else card
+    if token:
+        found = re.sub(r"[\s_]+", "_", token.strip().upper().removesuffix(" TOKEN"))
+        found = TOKEN_ALIASES.get(found, found)
+        if found not in TOKENS:
+            raise ValueError(f"Unknown token '{token}'. Use one of: {', '.join(TOKENS)}.")
+    else:
+        found = TOKEN_GIVERS.get(giver)
+        if not found:
+            raise ValueError(f"Say which token it was with token, one of: {', '.join(TOKENS)}.")
+    if found not in PLAYER_TOKENS and (kind in LANDSCAPES or card == "Teacher"):
+        raise ValueError(f"The card of this event must be the pile the {TOKENS[found]} went on, with {card} as the cause.")
+    return found
 
 FROM_ZONES = ("HAND", "DECK", "DISCARD", "IN_PLAY", "SUPPLY", "NON_SUPPLY", "TRASH", "SET_ASIDE")
 ZONE_ALIASES = {"DISCARD_PILE": "DISCARD", "DRAW_PILE": "DECK", "PLAY": "IN_PLAY", "MAT": "SET_ASIDE"}
@@ -291,7 +352,7 @@ def describe_sun_tokens(cur, game_id: str, plays: dict[str, int]) -> str:
     reckless = find_trait_piles(cur, game_id).get("Reckless")
     removed += sum(plays[card_id] for card_id, name in omens if name == reckless)
     cur.execute(f"""
-        SELECT COALESCE(SUM({SUN_REMOVED_SQL}), 0) FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+        SELECT COALESCE(SUM({FOLLOWED_SQL}), 0) FROM gameevents e JOIN cards c ON c.card_id = e.card_id
         WHERE e.game_id = %s AND e.action_type = 'PLAY' AND c.name = ANY(%s);
     """, (game_id, list(OMENS)))
     left, prophecy = start - int(cur.fetchone()[0]), prophecies[0]
@@ -307,54 +368,57 @@ def check_extra_turn(extra_turn: int) -> None:
         raise ValueError(f"extra_turn must be 0 (normal turn) or higher, got {extra_turn}.")
 
 def insert_events(cur, game_id: str, player_id: str, turn_number: int,
-                  events: list[tuple[str, str, int, str | None, str | None, str | None, str | None]], repeat: bool,
+                  events: list[tuple], repeat: bool,
                   active_player_id: str, extra_turn: int) -> None:
-    """Inserts one player's (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id) events in order."""
+    """Inserts one player's events in order.
+
+    Each is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id, token).
+    """
     insert_player_events(cur, game_id, turn_number, [(player_id, *event) for event in events], repeat,
                          active_player_id, extra_turn)
 
 def insert_player_events(cur, game_id: str, turn_number: int,
-                         events: list[tuple[str, str, str, int, str | None, str | None, str | None, str | None]], repeat: bool,
+                         events: list[tuple], repeat: bool,
                          active_player_id: str, extra_turn: int) -> None:
     """Inserts events that each start with the player they happened to. Refuses an immediate resend."""
     if not repeat:
         cur.execute("""
             SELECT player_id, action_type, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id,
-                   active_player_id, extra_turn
+                   token, active_player_id, extra_turn
             FROM gameevents
             WHERE game_id = %s AND turn_number = %s ORDER BY event_id DESC LIMIT %s;
         """, (game_id, turn_number, len(events)))
         latest = [tuple(row) for row in cur.fetchall()][::-1]
         # Compared without the owner when none was given, since the stored one may have been filled in.
         if len(latest) == len(events) and all(
-                stored[:7] == event[:7] and event[7] in (None, stored[7]) and stored[8:] == (active_player_id, extra_turn)
+                stored[:7] == event[:7] and event[7] in (None, stored[7]) and stored[8:] == (event[8], active_player_id, extra_turn)
                 for stored, event in zip(latest, events)):
             raise ValueError("The latest events recorded for this turn are identical, so this looks like a "
                              "resend. If it really happened again, call again with repeat=True.")
-    for player_id, action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id in events:
+    for player_id, action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id, token in events:
         cur.execute("""
             INSERT INTO gameevents (game_id, player_id, turn_number, action_type, card_id, quantity,
                                     active_player_id, extra_turn, from_zone, cause_card_id, to_zone,
-                                    cause_player_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                                    cause_player_id, token)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """, (game_id, player_id, turn_number, action, card_id, quantity, active_player_id, extra_turn,
-              from_zone, cause_card_id, to_zone, cause_player_id))
+              from_zone, cause_card_id, to_zone, cause_player_id, token))
 
 def is_lasting_hit(cause: str | None, action: str, card: str, to_zone: str | None, own_turn: bool) -> bool:
-    """Whether an opponent's Corsair, Blockade or Frigate did this.
+    """Whether an opponent's Corsair, Blockade, Frigate, Haunted Woods or Swamp Hag did this.
 
     Blockade also gains and sets aside its owner's own card. Frigate also hurts players who play an
     Action on someone else's turn.
     """
     return ((own_turn or cause == "Frigate") and LASTING_ATTACKS.get(cause) == action
-            and (cause != "Blockade" or (card == "Curse" and to_zone != "SET_ASIDE")))
+            and (cause not in CURSING_ATTACKS or (card == "Curse" and to_zone != "SET_ASIDE")))
 
 def find_lasting_attackers(cur, game_id: str, event_ids: list[int]) -> dict[int, list[dict]]:
     """For each of these hits, the other players with that card still in play, in seating order.
 
     It stayed at the end of their latest turn, or the player whose turn it is (when that is not the hurt player)
     has played it this turn. Leaves out players whose attack did not affect the hurt player, because of a Moat
-    revealed right after every play of it or a Lighthouse in play.
+    revealed right after every play of it or a Lighthouse or Champion in play.
     """
     cur.execute(f"""
         WITH events AS MATERIALIZED (  -- read once: there is no index by game
@@ -397,7 +461,7 @@ def find_lasting_attackers(cur, game_id: str, event_ids: list[int]) -> dict[int,
                    WHERE l.player_id = a.player_id AND l.active_player_id = a.player_id AND l.action_type = 'PLAY'
                      AND l.card_id = a.cause AND l.turn_number = a.attack_turn AND l.extra_turn = a.attack_extra)
           AND NOT EXISTS (
-              SELECT 1 FROM events l JOIN cards c ON c.card_id = l.card_id AND c.name = 'Lighthouse'
+              SELECT 1 FROM events l JOIN cards c ON c.card_id = l.card_id AND c.name IN ('Lighthouse', 'Champion')
               WHERE l.player_id = a.victim AND l.active_player_id = a.victim
                 AND l.action_type = 'STAY_IN_PLAY'
                 AND l.turn_number = a.attack_turn - CASE WHEN a.victim_seat > a.seat_order THEN 1 ELSE 0 END
@@ -481,10 +545,10 @@ def match_blockades(aside: dict[str, dict[str, int]], turn: list[tuple], event_i
     return possible, certain
 
 def find_attack_owners(cur, game_id: str, event_ids: list[int]) -> tuple[dict[int, list[tuple[str, str]]], dict[int, str], set[int]]:
-    """Who can have caused each of these Corsair, Blockade and Frigate hits: (ID, name) by event_id.
+    """Who can have caused each of these hits on a player's own turn: (ID, name) by event_id.
 
     Also returns the owners that are certain, which can include other Curses of the same turn, and the hits that
-    were narrowed down by the cards the Blockades set aside.
+    were narrowed down by the cards the Blockades set aside or the cards bought with several Swamp Hags out.
     """
     found = find_lasting_attackers(cur, game_id, event_ids)
     certain = {event_id: attackers[0]['id'] for event_id, attackers in found.items() if len(attackers) == 1}
@@ -492,28 +556,40 @@ def find_attack_owners(cur, game_id: str, event_ids: list[int]) -> tuple[dict[in
     narrowed = set()
     if several:
         cur.execute("""
-            SELECT h.event_id, h.player_id, h.turn_number, h.extra_turn, h.cause_card_id FROM gameevents h
-            JOIN cards c ON c.card_id = h.cause_card_id WHERE h.event_id = ANY(%s) AND c.name = 'Blockade' ORDER BY 1;
-        """, (several,))
-        for event_id, victim, turn, extra, blockade in cur.fetchall():
+            SELECT h.event_id, h.player_id, h.turn_number, h.extra_turn, h.cause_card_id, c.name FROM gameevents h
+            JOIN cards c ON c.card_id = h.cause_card_id WHERE h.event_id = ANY(%s) AND c.name = ANY(%s) ORDER BY 1;
+        """, (several, list(CURSING_ATTACKS)))
+        for event_id, victim, turn, extra, attack, attack_name in cur.fetchall():
+            # A Blockade gives a Curse for a copy of its card that is gained, a Swamp Hag for any card that is bought.
+            cur.execute("""
+                SELECT e.event_id, CASE WHEN e.action_type = 'GAIN' AND e.cause_card_id = %s AND c.name = 'Curse' THEN 'CURSE'
+                                        WHEN e.action_type = ANY(%s) AND c.rules_text IS DISTINCT FROM 'Event' THEN 'GAIN'
+                                        ELSE 'OTHER' END,
+                       e.card_id, e.quantity, e.cause_player_id
+                FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+                WHERE e.game_id = %s AND e.player_id = %s AND e.active_player_id = %s AND e.turn_number = %s AND e.extra_turn = %s
+                ORDER BY e.event_id;
+            """, (attack, ['BUY'] if attack_name == "Swamp Hag" else ['BUY', 'GAIN'], game_id, victim, victim, turn, extra))
+            events = [tuple(row) for row in cur.fetchall()]
             aside = {}
             for attacker in found[event_id]:
+                if attack_name == "Swamp Hag":
+                    cur.execute("""
+                        SELECT COALESCE(SUM(quantity), 0) FROM gameevents
+                        WHERE game_id = %s AND player_id = %s AND active_player_id = player_id AND turn_number = %s
+                          AND extra_turn = %s AND card_id = %s AND action_type = 'PLAY';
+                    """, (game_id, attacker['id'], attacker['turn'], attacker['extra'], attack))
+                    plays = int(cur.fetchone()[0])
+                    aside[attacker['id']] = {card: plays for _, kind, card, *_ in events if kind == "GAIN" and plays}
+                    continue
                 cur.execute("""
                     SELECT card_id, SUM(quantity) FROM gameevents
                     WHERE game_id = %s AND player_id = %s AND active_player_id = player_id AND turn_number = %s
                       AND extra_turn = %s AND cause_card_id = %s
                       AND (action_type = 'SET_ASIDE' OR action_type = 'GAIN' AND to_zone = 'SET_ASIDE') GROUP BY 1;
-                """, (game_id, attacker['id'], attacker['turn'], attacker['extra'], blockade))
+                """, (game_id, attacker['id'], attacker['turn'], attacker['extra'], attack))
                 aside[attacker['id']] = {card: int(quantity) for card, quantity in cur.fetchall()}
-            cur.execute("""
-                SELECT e.event_id, CASE WHEN e.action_type = 'GAIN' AND e.cause_card_id = %s AND c.name = 'Curse' THEN 'CURSE'
-                                        WHEN e.action_type IN ('GAIN', 'BUY') THEN 'GAIN' ELSE 'OTHER' END,
-                       e.card_id, e.quantity, e.cause_player_id
-                FROM gameevents e JOIN cards c ON c.card_id = e.card_id
-                WHERE e.game_id = %s AND e.player_id = %s AND e.active_player_id = %s AND e.turn_number = %s AND e.extra_turn = %s
-                ORDER BY e.event_id;
-            """, (blockade, game_id, victim, victim, turn, extra))
-            possible, settled = match_blockades(aside, [tuple(row) for row in cur.fetchall()], event_id)
+            possible, settled = match_blockades(aside, events, event_id)
             if len(possible) < len(found[event_id]):
                 narrowed.add(event_id)
                 found[event_id] = [attacker for attacker in found[event_id] if attacker['id'] in possible]
@@ -522,12 +598,12 @@ def find_attack_owners(cur, game_id: str, event_ids: list[int]) -> tuple[dict[in
 
 def check_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_number: int,
                         events: list[tuple]) -> tuple[list[tuple], int]:
-    """Checks the reported owners of Corsair, Blockade and Frigate. Returns the events and how many are such hits.
+    """Checks the reported owners of Corsair, Blockade and the like. Returns the events and how many are such hits.
 
     Also refuses a card set aside by Blockade that is not recorded as gained.
 
-    Each event is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id). Several Curses
-    in one event are split when they can come from different players' Blockades.
+    Each event is (action, card_id, quantity, from_zone, cause_card_id, to_zone, cause_player_id, token). Several Curses
+    in one event are split when they can come from different players' Blockades or Swamp Hags.
     """
     if not any(event[4] or event[6] for event in events):
         return events, 0
@@ -535,7 +611,7 @@ def check_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_
                 (list({card_id for event in events for card_id in (event[1], event[4]) if card_id}),))
     names = dict(cur.fetchall())
     checked, hits = [], 0
-    for action, card_id, quantity, from_zone, cause_id, to_zone, owner_id in events:
+    for action, card_id, quantity, from_zone, cause_id, to_zone, owner_id, token in events:
         cause = names.get(cause_id)
         if cause == "Blockade" and action == "SET_ASIDE":
             raise ValueError("Blockade gains the card it sets aside. Record it as one GAIN with to_zone SET_ASIDE instead of a "
@@ -543,26 +619,26 @@ def check_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_
                              "that to_zone, replace it.")
         hit = is_lasting_hit(cause, action, names.get(card_id), to_zone, player_id == active_id)
         if owner_id and not hit:
-            raise ValueError("cause_player is only for a card trashed to an opponent's Corsair or a Curse from an opponent's "
-                             f"Blockade, on {player_id}'s own turn, or a discard to an opponent's Frigate. Otherwise leave "
-                             "it out.")
+            raise ValueError("cause_player is only for a card trashed to an opponent's Corsair, a Curse from an opponent's "
+                             f"Blockade or Swamp Hag or a hand put back by Haunted Woods, on {player_id}'s own turn, or a "
+                             "discard to an opponent's Frigate. Otherwise leave it out.")
         if owner_id == player_id:
             raise ValueError(f"{player_id} cannot be hurt by their own {cause}. Check whose it was, or leave out cause_player.")
         copies = 1
-        if hit and not owner_id and cause == "Blockade" and quantity > 1:
+        if hit and not owner_id and cause in CURSING_ATTACKS and quantity > 1:
             cur.execute("""
                 SELECT COUNT(DISTINCT player_id) FROM gameevents WHERE game_id = %s AND card_id = %s
                   AND action_type = 'STAY_IN_PLAY' AND player_id <> %s AND turn_number BETWEEN %s AND %s;
             """, (game_id, cause_id, player_id, turn_number - 1, turn_number))
             if cur.fetchone()[0] > 1:
                 copies, quantity = quantity, 1
-        checked += [(action, card_id, quantity, from_zone, cause_id, to_zone, owner_id)] * copies
+        checked += [(action, card_id, quantity, from_zone, cause_id, to_zone, owner_id, token)] * copies
         hits += copies if hit else 0
     return checked, hits
 
 def fill_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_number: int, extra_turn: int,
                        hits: int) -> str:
-    """Saves whose Corsair, Blockade or Frigate the latest hits were, where that is certain, and describes them."""
+    """Saves whose Corsair, Blockade or other lasting attack the latest hits were, where that is certain, and describes them."""
     if not hits:
         return ""
     cur.execute("""
@@ -588,7 +664,8 @@ def fill_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_n
         if event_id in certain:
             owner_id = certain[event_id]
             note = (f" Saved as {names[owner_id]} ({owner_id})'s {cause}, "
-                    + ("going by the cards the Blockades set aside." if event_id in narrowed
+                    + ("since each Swamp Hag gives a Curse for every card bought." if event_id in narrowed and cause == "Swamp Hag"
+                       else "going by the cards the Blockades set aside." if event_id in narrowed
                        else "since no other opponent has one recorded as still in play that affects them."))
         elif who:
             note = (f" NOTE: {who} each have one in play, so no single owner is saved for the {cause} and it is shown as "
@@ -599,7 +676,7 @@ def fill_attack_owners(cur, game_id: str, player_id: str, active_id: str, turn_n
         if note not in notes:
             notes.append(note)
     if set(certain) - set(blank):
-        notes.append(" This also settled whose Blockade gave the earlier Curse this turn.")
+        notes.append(" This also settled who gave the earlier Curse this turn.")
     return "".join(notes)
 
 def describe_turn(turn_number: int, player_id: str, active_player_id: str | None, extra_turn: int) -> str:
@@ -689,7 +766,7 @@ def kingdom_card_history(cur, player_id: str | None, include_unfinished: bool, i
     cur.execute(f"""
         WITH omens AS (
             SELECT e.game_id, e.turn_number, e.event_id, COALESCE(e.active_player_id, e.player_id) AS player_id,
-                   SUM({SUN_REMOVED_SQL}) OVER (PARTITION BY e.game_id ORDER BY e.event_id) AS removed
+                   SUM({FOLLOWED_SQL}) OVER (PARTITION BY e.game_id ORDER BY e.event_id) AS removed
             FROM gameevents e JOIN cards c ON c.card_id = e.card_id
             WHERE e.action_type = 'PLAY' AND c.name = ANY(%(omens)s)
               AND e.game_id IN (SELECT game_id FROM gamekingdomcards WHERE role = 'DIVINE_WIND')
@@ -947,7 +1024,7 @@ def get_player_strategy(player_identifier: str, include_test_games: bool = False
     return run_analysis(player_identifier, analyze)
 
 def find_shared_hits(cur, player_id: str, cause_id: str | None, include_test_games: bool) -> tuple[list[dict], set[str]]:
-    """Corsair, Blockade and Frigate hits on others without a saved owner, when this player is one of several
+    """Hits by lasting attacks such as Corsair on others without a saved owner, when this player is one of several
     who can have caused them. Totals in the form get_card_effects uses, and the test games with such hits."""
     cur.execute("""
         SELECT e.game_id, e.event_id, e.player_id, e.active_player_id, e.action_type, e.quantity, e.to_zone,
@@ -990,14 +1067,14 @@ def get_card_effects(player_identifier: str, cause: str | None = None, include_t
     unfinished games, split by whether they happened to the player or to opponents. Cards
     that only affect their owner, such as Moat, Monkey and Search, are also counted on other
     players' turns. Events, Traits and Prophecies are listed too, marked as such; a Trait or Prophecy
-    belongs to no one, so it is counted for the player it happened to. Corsair, Blockade and
-    Frigate hurt players on their own turns. Those count for the card's owner, and are also shown for
+    belongs to no one, so it is counted for the player it happened to. Corsair, Blockade,
+    Frigate, Haunted Woods and Swamp Hag hurt players on their own turns. Those count for the card's owner, and are also shown for
     the player who was hurt, as from the owner's copy. If the owner was not recorded, they are shown only
     for the player who was hurt, as "from an opponent's copy"; do not guess whose it was. Set
     cause to one card's name to see only that card. The cause is optional when recording,
     so these are minimum counts: say so, and never treat a missing cause as "it never happened".
     Victory tokens (VP_TOKEN) count for the card that gave them, even without a cause.
-    When several players had the same Corsair, Blockade or Frigate in play, the hit is listed for each
+    When several players had the same one of these in play, the hit is listed for each
     of them as "from this or another player's copy", so do not add those lines up across players.
     For Masquerade, each passed card is counted twice: as PASS for the giver and RECEIVE for the
     player who got it. Opponents also pass to each other, so an opponent's RECEIVE is not always
@@ -1023,7 +1100,8 @@ def get_card_effects(player_identifier: str, cause: str | None = None, include_t
             SELECT cause.name AS cause, cause.rules_text AS cause_kind,
                    CASE WHEN e.cause_player_id = %s THEN 'opponents'
                         WHEN (cause.name = 'Corsair' AND e.action_type = 'TRASH' AND e.player_id = e.active_player_id)
-                          OR (cause.name = 'Blockade' AND e.action_type = 'GAIN' AND c.name = 'Curse'
+                          OR (cause.name = 'Haunted Woods' AND e.action_type = 'TOPDECK' AND e.player_id = e.active_player_id)
+                          OR (cause.name IN ('Blockade', 'Swamp Hag') AND e.action_type = 'GAIN' AND c.name = 'Curse'
                               AND e.player_id = e.active_player_id AND e.to_zone IS DISTINCT FROM 'SET_ASIDE')
                           OR (cause.name = 'Frigate' AND e.action_type = 'DISCARD')
                         THEN 'self, from ' || COALESCE(owner.first_name, 'an opponent') || '''s copy'
@@ -1126,18 +1204,20 @@ class RecordedEvent(BaseModel):
     cause: str | None = Field(default=None, description=(
         "The card, Event, Trait or Prophecy that caused this, e.g. Witch for a Curse gained. Only if known."))
     cause_player: str | None = Field(default=None, description=(
-        "Whose Corsair, Blockade or Frigate it was, when an opponent's hurt this player later. Only if the user said "
+        f"Whose {LASTING_ATTACK_NAMES} it was, when an opponent's hurt this player later. Only if the user said "
         "so; it is filled in when the log shows whose it was. Leave out for every other card."))
+    token: str | None = Field(default=None, description=(
+        f"Only for TOKEN: one of {', '.join(TOKENS)}. Needed for Teacher; otherwise it follows from the cause."))
 
 
 # Turns that gave the player an extra turn for which no event was recorded. Everything in play was discarded in it,
 # or STAY_IN_PLAY would have been recorded. An extra turn with an empty hand can leave nothing to record, and one
 # where nothing was played can leave only its starting hand.
-UNRECORDED_EXTRA_TURNS = """
+UNRECORDED_EXTRA_TURNS = f"""
     SELECT DISTINCT given.turn_number, given.player_id
     FROM gameevents given JOIN cards c ON c.card_id = given.card_id
     WHERE given.game_id = %(game)s AND given.extra_turn = 0 AND given.player_id = given.active_player_id
-      AND (c.name, given.action_type) IN (('Journey', 'BUY'), ('Outpost', 'PLAY'))
+      AND (c.name, given.action_type) IN {EXTRA_TURN_GIVERS}
       AND NOT EXISTS (SELECT 1 FROM gameevents x WHERE x.game_id = given.game_id AND x.extra_turn > 0
                         AND x.turn_number = given.turn_number AND x.active_player_id = given.player_id)
 """
@@ -1158,7 +1238,7 @@ def drop_finished_repeaters(stayed: dict[str, int], left: dict[str, int], plays:
                 continue
             if found >= copies:
                 break
-            if cause in ("Flagship", "Daimyo"):  # these only cause the second play of a copy
+            if cause in REPLAY_ONLY:  # these only cause the second play of a copy
                 links[card][cause] = links[card].get(cause, 0) + quantity
                 continue
             # Without a zone, the first play and the repeats look the same, so share them out.
@@ -1262,7 +1342,7 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
             cur.execute("""
                 SELECT e.event_id, e.player_id, e.active_player_id, e.extra_turn, e.action_type, e.quantity,
                        COALESCE(c.name, e.card_id) AS card_name, e.from_zone, e.to_zone,
-                       cause.name AS cause_name, owner.first_name AS owner_name
+                       cause.name AS cause_name, owner.first_name AS owner_name, e.token
                 FROM gameevents e LEFT JOIN cards c ON c.card_id = e.card_id
                 LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
                 LEFT JOIN players owner ON owner.player_id = e.cause_player_id
@@ -1307,9 +1387,12 @@ def get_turn_log(game_id: str, turn_number: int) -> str:
             log_output += f"\nPlayer {player}, {describe_turn(turn_number, player, active, row['extra_turn'])}:\n"
         origin = describe_origin(row['from_zone'], row['to_zone'], row['cause_name'],
                                  row['owner_name'] or shared.get(row['event_id']))
-        log_output += (f"  - {row['action_type']}: {row['quantity']}x {row['card_name'] or 'Nothing'}{origin} "
+        what = f"{row['quantity']}x {row['card_name'] or 'Nothing'}"
+        if row['token']:
+            what = TOKENS[row['token']] + ("" if row['token'] in PLAYER_TOKENS else f" on {row['card_name']}")
+        log_output += (f"  - {row['action_type']}: {what}{origin} "
                        f"[{row['event_id']}]\n")
-    for kind, players in (("turn", empty), ("extra turn (from Journey or Outpost)", empty_extra)):
+    for kind, players in (("turn", empty), ("extra turn (from Journey, Mission or Outpost)", empty_extra)):
         if players:
             log_output += (f"\nNothing recorded for the {kind} of {', '.join(names.get(player, player) for player in players)}: "
                            "either they had no cards in hand, or the turn was not logged.\n")
@@ -1396,7 +1479,8 @@ def log_complete_turn(game_id: str, player_identifier: str, turn_number: int,
     correcting one, in which case set correction=True. For an extra turn (e.g. from
     Outpost) keep the same turn_number and set extra_turn=1, or 2 for a second one.
     If a Shadow card (Alley, Fishmonger, Ninja, Ronin, Tanuki) was played from the deck, use
-    log_ordered_events instead, since this tool takes played cards out of the hand.
+    log_ordered_events instead, since this tool takes played cards out of the hand. Use it too for a turn with
+    Reserve cards, exchanges or tokens from Adventures.
     """
     conn = get_db_connection()
     cur = conn.cursor()
@@ -1507,12 +1591,13 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
                    card_identifier: str, quantity: int, repeat: bool = False,
                    correction: bool = False, active_player: str | None = None,
                    extra_turn: int = 0, from_zone: str | None = None, cause: str | None = None,
-                   to_zone: str | None = None, cause_player: str | None = None) -> str:
+                   to_zone: str | None = None, cause_player: str | None = None,
+                   token: str | None = None) -> str:
     """Logs an individual discrete game action (e.g. out-of-turn DISCARD events).
 
     action_type is one of PLAY, DRAW, BUY, GAIN, TRASH, DISCARD, REVEAL, CLEANUP,
-    TOPDECK, SET_ASIDE, RETURN, STAY_IN_PLAY or VP_TOKEN (quantity is
-    the tokens, card is the source). An event identical to the one just recorded is
+    TOPDECK, SET_ASIDE, RETURN, STAY_IN_PLAY, CALL (a Reserve card), TOKEN (see
+    log_ordered_events) or VP_TOKEN (quantity is the tokens, card is the source). An event identical to the one just recorded is
     refused as a likely resend; set repeat=True only if it really happened again.
     Finished games are refused; set correction=True only if the user is correcting one.
 
@@ -1533,7 +1618,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     SET_ASIDE). Give it only when that is unusual and known, e.g. a card gained to HAND
     because of Artisan. For a card put on the bottom of the deck, record TOPDECK to DECK_BOTTOM.
 
-    cause_player is only for Corsair, Blockade and Frigate, which hurt players on their own turns: whose card
+    cause_player is only for Corsair, Blockade, Frigate, Haunted Woods and Swamp Hag, which hurt players on their own turns: whose card
     it was. Give it if the user said so; if only one opponent has one in play, it is filled in.
     """
     conn = get_db_connection()
@@ -1541,6 +1626,7 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
     try:
         action, zone = normalize_action(action_type), normalize_zone(from_zone)
         refuse_one_sided_pass([action], correction)
+        refuse_unpaired_exchange([(action, quantity)], correction)
         destination = normalize_zone(to_zone, "to_zone")
         check_quantities("Event", {card_identifier: quantity}, minimum=1)
         check_extra_turn(extra_turn)
@@ -1551,13 +1637,15 @@ def log_game_event(game_id: str, player_identifier: str, turn_number: int, actio
         cause_id = resolve_card_id(cur, cause) if cause else None
         owner_id = check_turn(cur, game_id, cause_player, turn_number, correction) if cause_player else None
         events, hits = check_attack_owners(cur, game_id, player_id, active_id, turn_number,
-                                           [(action, card_id, quantity, zone, cause_id, destination, owner_id)])
+                                           [(action, card_id, quantity, zone, cause_id, destination, owner_id,
+                                             find_token(cur, action, card_id, cause_id, token))])
         insert_events(cur, game_id, player_id, turn_number, events, repeat, active_id, extra_turn)
         owners = fill_attack_owners(cur, game_id, player_id, active_id, turn_number, extra_turn, hits)
         sun_tokens = describe_sun_tokens(cur, game_id, {card_id: quantity}) if action == "PLAY" else ""
+        mat = describe_mat_problem(cur, game_id, player_id) if action == "CALL" else ""
         conn.commit()
         return (f"Successfully logged {action} for {player_id}, "
-                f"{describe_turn(turn_number, player_id, active_id, extra_turn)}.{owners}{sun_tokens}")
+                f"{describe_turn(turn_number, player_id, active_id, extra_turn)}.{owners}{sun_tokens}{mat}")
     except Exception as e:
         conn.rollback()
         return f"Failed to log event: {e}"
@@ -1606,9 +1694,9 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     to_zone SET_ASIDE because of Blockade, not a SET_ASIDE. When they go to the hand (Native
     Village, Haven, Blockade), record DRAW from SET_ASIDE.
 
-    An opponent's Corsair, Blockade or Frigate hurts players on their own turns: record TRASH of the Silver or
-    Gold from IN_PLAY because of Corsair, GAIN of the Curse because of Blockade, or DISCARD from HAND because of
-    Frigate. Set cause_player to whose card
+    An opponent's Corsair, Blockade, Frigate, Haunted Woods or Swamp Hag hurts players on their own turns: record
+    TRASH of the Silver or Gold from IN_PLAY because of Corsair, GAIN of the Curse because of Blockade or Swamp Hag,
+    DISCARD from HAND because of Frigate, or TOPDECK from HAND because of Haunted Woods. Set cause_player to whose card
     it was if the user said so; if only one opponent has one in play, it is filled in.
 
     Shadow cards (Alley, Fishmonger, Ninja, Ronin, Tanuki) can be played from the deck: record PLAY from
@@ -1622,6 +1710,22 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
     Riverboat: on the next turn, record PLAY of the set-aside card from SET_ASIDE, with cause Riverboat.
     Events: record BUY of the Event, then what it did with the Event as the cause. For Foresight, record
     SET_ASIDE from DECK, and DRAW from SET_ASIDE after the CLEANUP. Debt is not recorded.
+    Adventures. Reserve cards (Guide, Duplicate, Coin of the Realm and so on): record the PLAY, then SET_ASIDE from
+    IN_PLAY with the card itself as the cause, which puts it on the Tavern mat. When it is called, record CALL, then
+    what it did with it as the cause. A Copper put on the mat by Miser is SET_ASIDE from HAND because of Miser, and a
+    Wine Merchant that leaves the mat is DISCARD from SET_ASIDE because of Wine Merchant. For a card replayed by Royal
+    Carriage, only the second play has it as the cause.
+    Page and Peasant: an exchange is not a gain. Record RETURN of the old card from IN_PLAY, then EXCHANGE of the new
+    one from NON_SUPPLY, both because of the old card, in the same call.
+    Tokens: when one is put on a pile, record TOKEN with that pile as the card and Teacher or the Event as the cause; for
+    Teacher, say which one with token. What a token on a pile does has the card that put it there as the cause, e.g.
+    DRAW because of Pathfinding. When a player takes a -1 Card or -$1 token, record TOKEN for that player with the card
+    that did it, e.g. Relic, as both the card and the cause.
+    Inheritance: TOKEN with the chosen card because of Inheritance. An Estate played as it is PLAY Estate, then PLAY of that
+    card from SET_ASIDE because of Inheritance; only the Estate is discarded or stays in play.
+    Hireling and Champion stay in play for good, so record STAY_IN_PLAY every turn. Save: SET_ASIDE from HAND, and DRAW from
+    SET_ASIDE after the CLEANUP. Mission gives an extra turn, like Outpost.
+
     Omens remove Sun tokens (two if the Omen's pile is Reckless); the result says how many are left and when the Prophecy becomes active.
     """
     if not events:
@@ -1632,6 +1736,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
             check_extra_turn(extra_turn)
             actions = [normalize_action(event.action_type) for event in events]
             refuse_one_sided_pass(actions, correction)
+            refuse_unpaired_exchange([(action, event.quantity) for action, event in zip(actions, events)], correction)
             zones = [normalize_zone(event.from_zone) for event in events]
             destinations = [normalize_zone(event.to_zone, "to_zone") for event in events]
             player_id = check_turn(cur, game_id, player_identifier, turn_number, correction)
@@ -1640,6 +1745,7 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
                          resolve_card_id(cur, event.cause) if event.cause else None, destination,
                          check_turn(cur, game_id, event.cause_player, turn_number, correction) if event.cause_player else None)
                         for action, zone, destination, event in zip(actions, zones, destinations, events)]
+            prepared = [(*row, find_token(cur, row[0], row[1], row[4], event.token)) for row, event in zip(prepared, events)]
             check_platinum_colony(cur, game_id, [card_id for _, card_id, *_ in prepared])
             prepared, hits = check_attack_owners(cur, game_id, player_id, active_id, turn_number, prepared)
             insert_events(cur, game_id, player_id, turn_number, prepared, repeat, active_id, extra_turn)
@@ -1649,9 +1755,10 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
                 if action == "PLAY":
                     plays[card_id] = plays.get(card_id, 0) + quantity
             sun_tokens = describe_sun_tokens(cur, game_id, plays) if plays else ""
+            mat = describe_mat_problem(cur, game_id, player_id) if "CALL" in actions else ""
         conn.commit()
         return (f"Recorded {len(events)} ordered events for {player_id} in {game_id}, "
-                f"{describe_turn(turn_number, player_id, active_id, extra_turn)}.{owners}{sun_tokens}")
+                f"{describe_turn(turn_number, player_id, active_id, extra_turn)}.{owners}{sun_tokens}{mat}")
     except Exception as e:
         conn.rollback()
         return f"Failed to log ordered events: {e}"
@@ -1661,11 +1768,11 @@ def log_ordered_events(game_id: str, player_identifier: str, turn_number: int,
 
 @mcp.tool()
 def set_attack_owner(game_id: str, event_id: int, owner: str | None) -> str:
-    """Records or corrects whose Corsair, Blockade or Frigate hurt a player, for one already recorded event.
+    """Records or corrects whose Corsair, Blockade or other lasting attack hurt a player, for one already recorded event.
 
     event_id is the number in brackets in get_turn_log. The event must be the TRASH because of
-    Corsair or the Curse GAIN because of Blockade, on the hurt player's own turn, or a DISCARD because of
-    Frigate. Use only what the
+    Corsair, the Curse GAIN because of Blockade or Swamp Hag or the TOPDECK because of Haunted Woods, on the hurt
+    player's own turn, or a DISCARD because of Frigate. Use only what the
     user said; owner null clears it. Works for finished games too, and changes nothing else.
     """
     conn = get_db_connection()
@@ -1681,8 +1788,8 @@ def set_attack_owner(game_id: str, event_id: int, owner: str | None) -> str:
                 raise ValueError(f"Event {event_id} was not found in {game_id}.")
             player_id, active_id, action, card, to_zone, cause = row
             if not is_lasting_hit(cause, action, card, to_zone, player_id == active_id):
-                raise ValueError(f"Event {event_id} is {action} {card} for {player_id}, not something an opponent's Corsair, "
-                                 "Blockade or Frigate did.")
+                raise ValueError(f"Event {event_id} is {action} {card} for {player_id}, not something an opponent's "
+                                 f"{LASTING_ATTACK_NAMES} did.")
             owner_id = resolve_player_id(cur, owner) if owner else None
             if owner_id:
                 cur.execute("SELECT 1 FROM gameplayers WHERE game_id = %s AND player_id = %s;", (game_id, owner_id))
@@ -1750,8 +1857,8 @@ def log_masquerade(game_id: str, active_player: str, turn_number: int, passes: d
                 return "Nothing recorded: fewer than two players had cards in hand, so no cards were passed."
             check_platinum_colony(cur, game_id, [card_id for *_, card_id in matched])
             cause = resolve_card_id(cur, "Masquerade")
-            events = [(passer, "PASS", card_id, 1, "HAND", cause, None, None) for passer, _, card_id in matched]
-            events += [(recipient, "RECEIVE", card_id, 1, None, cause, "HAND", None) for _, recipient, card_id in matched]
+            events = [(passer, "PASS", card_id, 1, "HAND", cause, None, None, None) for passer, _, card_id in matched]
+            events += [(recipient, "RECEIVE", card_id, 1, None, cause, "HAND", None, None) for _, recipient, card_id in matched]
             insert_player_events(cur, game_id, turn_number, events, repeat, active_id, extra_turn)
             cur.execute("SELECT card_id, name FROM cards WHERE card_id = ANY(%s);", ([card_id for *_, card_id in matched],))
             names = {row[0]: row[1] for row in cur.fetchall()}
@@ -1869,7 +1976,7 @@ def start_smart_game(player_names: list[str], uses_platinum_colony: bool,
 
 KINGDOM_SIZE = 10
 # Values of cards.rules_text.
-NEVER_IN_KINGDOM = ("Basic Supply", "Basic Prosperity Supply", "Loot")
+NEVER_IN_KINGDOM = ("Basic Supply", "Basic Prosperity Supply", "Loot", "Traveller")
 LANDSCAPES = ("Event", "Trait", "Prophecy")
 
 def check_kingdom(cur, game_id: str) -> str:
@@ -1970,7 +2077,8 @@ def set_kingdom_cards(game_id: str, kingdom_cards: list[str], replace: bool = Fa
             cards = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
             wrong = sorted({cards[card_id][0] for card_id in card_ids if cards[card_id][1] in NEVER_IN_KINGDOM})
             if wrong:
-                raise ValueError(f"Not Kingdom cards: {', '.join(wrong)}. Leave out basic cards and Loot.")
+                raise ValueError(f"Not Kingdom cards: {', '.join(wrong)}. Leave out basic cards, Loot and the "
+                                 "cards Page and Peasant are exchanged for.")
             if riverboat_id and cards[riverboat_id][1] in LANDSCAPES:
                 raise ValueError(f"{cards[riverboat_id][0]} cannot be set aside for Riverboat; it is not an Action card.")
             repeated = sorted({cards[card_id][0] for card_id in card_ids
@@ -2016,7 +2124,7 @@ def get_prophecy_status(game_id: str) -> str:
         prophecies, start = find_prophecies(cur, game_id), count_starting_sun_tokens(cur, game_id)
         cur.execute(f"""
             SELECT e.player_id, p.first_name, e.turn_number, e.extra_turn, e.active_player_id, c.name, e.quantity,
-                   {SUN_REMOVED_SQL} AS removes
+                   {FOLLOWED_SQL} AS removes
             FROM gameevents e JOIN cards c ON c.card_id = e.card_id JOIN players p ON p.player_id = e.player_id
             WHERE e.game_id = %s AND e.action_type = 'PLAY' AND c.name = ANY(%s) ORDER BY e.event_id;
         """, (game_id, list(OMENS)))
@@ -2050,6 +2158,76 @@ def get_prophecy_status(game_id: str) -> str:
                          "user and add it with set_kingdom_cards and trait_piles.")
         elif traits.get("Reckless") in OMENS:
             lines.append(f"{traits['Reckless']} is on the Reckless pile, so each play of it removes two.")
+        return "\n".join(lines)
+    return run_analysis(None, analyze)
+
+def count_tavern_mats(cur, game_id: str) -> dict[str, dict[str, int]]:
+    """Cards on each player's Tavern mat by name. Below zero if more were called than were recorded as put there."""
+    cur.execute("""
+        SELECT e.player_id, c.name, SUM(CASE WHEN e.action_type = 'SET_ASIDE' THEN e.quantity ELSE -e.quantity END)
+        FROM gameevents e JOIN cards c ON c.card_id = e.card_id LEFT JOIN cards cause ON cause.card_id = e.cause_card_id
+        WHERE e.game_id = %s AND (
+            c.name = ANY(%s) AND (
+                e.action_type = 'CALL'
+                OR (e.action_type = 'SET_ASIDE' AND (cause.name = c.name OR cause.name IS NULL AND e.from_zone = 'IN_PLAY'))
+                OR (e.action_type IN ('DISCARD', 'TRASH', 'RETURN') AND e.from_zone = 'SET_ASIDE'
+                    AND COALESCE(cause.name, c.name) = c.name))
+            OR c.name = 'Copper' AND cause.name = 'Miser' AND e.action_type = 'SET_ASIDE')
+        GROUP BY 1, 2 ORDER BY 1, 2;
+    """, (game_id, list(RESERVE_CARDS)))
+    mats = {}
+    for player_id, name, count in cur.fetchall():
+        mats.setdefault(player_id, {})[name] = int(count)
+    return mats
+
+def describe_mat_problem(cur, game_id: str, player_id: str) -> str:
+    """Says if a player has called cards that were never recorded as put on their Tavern mat, or returns ""."""
+    wrong = [name for name, count in count_tavern_mats(cur, game_id).get(player_id, {}).items() if count < 0]
+    return (f" NOTE: more {' and '.join(wrong)} called than recorded on {player_id}'s Tavern mat. Check with the user; the "
+            "SET_ASIDE after an earlier PLAY may be missing.") if wrong else ""
+
+@mcp.tool()
+def get_mats_and_tokens(game_id: str) -> str:
+    """Shows each player's Tavern mat, tokens on piles and Journey token in a game with Adventures cards.
+
+    Worked out from the recorded events, so something that was not recorded makes it wrong. If it differs from the
+    table, check the log with the user. The -1 Card and -$1 tokens are not shown, since using them up is not recorded.
+    """
+    def analyze(cur, _):
+        cur.execute("""
+            SELECT gp.player_id, p.first_name FROM gameplayers gp JOIN players p ON p.player_id = gp.player_id
+            WHERE gp.game_id = %s ORDER BY gp.seat_order, gp.player_id;
+        """, (game_id,))
+        players = cur.fetchall()
+        if not players:
+            return f"Game {game_id} was not found."
+        mats = count_tavern_mats(cur, game_id)
+        cur.execute("""
+            SELECT DISTINCT ON (e.player_id, e.token) e.player_id, e.token, c.name FROM gameevents e
+            JOIN cards c ON c.card_id = e.card_id WHERE e.game_id = %s AND e.token <> ALL(%s)
+            ORDER BY e.player_id, e.token, e.event_id DESC;
+        """, (game_id, list(PLAYER_TOKENS)))
+        tokens = {}
+        for player_id, token, pile in cur.fetchall():
+            tokens.setdefault(player_id, {})[token] = pile
+        cur.execute(f"""
+            SELECT e.player_id, SUM({FOLLOWED_SQL}) FROM gameevents e JOIN cards c ON c.card_id = e.card_id
+            WHERE e.game_id = %s AND c.name = ANY(%s) AND e.action_type = CASE WHEN c.rules_text = 'Event' THEN 'BUY' ELSE 'PLAY' END
+            GROUP BY 1;
+        """, (game_id, list(JOURNEY_CARDS)))
+        turned = dict(cur.fetchall())
+        lines = [f"Tavern mats and tokens in {game_id}, from the recorded events:"]
+        for player_id, name in players:
+            mat = ", ".join(f"{count}x {card}" for card, count in mats.get(player_id, {}).items() if count > 0)
+            piles = "; ".join(f"{TOKENS[token]} on {tokens[player_id][token]}" for token in TOKENS
+                              if token in tokens.get(player_id, {}))
+            details = [f"Tavern mat: {mat or 'empty'}", f"tokens: {piles or 'none on piles'}"]
+            if player_id in turned:
+                details.append(f"Journey token: face {'down' if int(turned[player_id]) % 2 else 'up'}")
+            lines.append(f"  - {name} ({player_id}): {'. '.join(d[0].upper() + d[1:] for d in details)}.")
+            problem = describe_mat_problem(cur, game_id, player_id)
+            if problem:
+                lines.append(f"   {problem}")
         return "\n".join(lines)
     return run_analysis(None, analyze)
 
@@ -2129,8 +2307,8 @@ def log_starting_hand(game_id: str, player_identifier: str, turn_number: int, ha
 
     Finished games are refused; set correction=True only if the user is correcting one.
     For an extra turn keep the same turn_number and set extra_turn=1 (2 for a second one).
-    An empty hand ({}) saves nothing, but a normal turn still counts, and an extra turn from Journey or
-    Outpost still shows in the turn log.
+    An empty hand ({}) saves nothing, but a normal turn still counts, and an extra turn from Journey,
+    Mission or Outpost still shows in the turn log.
     """
     conn = get_db_connection()
     try:
@@ -2329,7 +2507,7 @@ def find_empty_extra_turns(cur, game_id: str, turn_number: int) -> list[str]:
 def describe_empty_hand(player_id: str, extra_turn: int = 0) -> str:
     if extra_turn:
         return (f"{player_id} had no cards in hand, so there was nothing to save. Once a later turn is recorded, the turn "
-                "log shows this extra turn from the Journey or Outpost that gave it.")
+                "log shows this extra turn from the Journey, Mission or Outpost that gave it.")
     return (f"{player_id} had no cards in hand, so there was nothing to save. The turn still counts: turns are worked "
             "out from the seating order once a later turn is recorded.")
 
@@ -2355,10 +2533,10 @@ STARTING_DECK = {"Copper": 7, "Estate": 3}
 # How each event changes the deck of the player it happened to.
 DECK_CHANGES_SQL = """
     SELECT e.event_id, e.player_id, e.card_id,
-           CASE WHEN e.action_type IN ('BUY', 'GAIN', 'RECEIVE') THEN e.quantity ELSE -e.quantity END AS change
+           CASE WHEN e.action_type IN ('BUY', 'GAIN', 'RECEIVE', 'EXCHANGE') THEN e.quantity ELSE -e.quantity END AS change
     FROM gameevents e JOIN cards c ON c.card_id = e.card_id
     WHERE e.game_id = %(game)s AND c.rules_text IS DISTINCT FROM 'Event'
-      AND e.action_type IN ('BUY', 'GAIN', 'RECEIVE', 'TRASH', 'RETURN', 'PASS')
+      AND e.action_type IN ('BUY', 'GAIN', 'RECEIVE', 'EXCHANGE', 'TRASH', 'RETURN', 'PASS')
       AND NOT (e.action_type = 'TRASH' AND e.from_zone IS NOT DISTINCT FROM 'SUPPLY')
 """
 
@@ -2380,10 +2558,10 @@ def calculate_final_decks(cur, game_id: str, roster: set[str]) -> dict[str, dict
 
 FIXED_VP = {"Estate": 1, "Duchy": 3, "Province": 6, "Colony": 10, "Curse": -1,
             "Harem": 2, "Island": 2, "Mill": 1, "Nobles": 2}
-VARIABLE_VP = ("Gardens", "Duke")
+VARIABLE_VP = ("Gardens", "Duke", "Distant Lands")
 
 def score_deck(cards: dict[str, int]) -> int:
-    """Victory points from a final deck, given card names and quantities."""
+    """Victory points from a final deck, given card names and quantities, without any for Distant Lands."""
     points = sum(FIXED_VP.get(name, 0) * quantity for name, quantity in cards.items())
     points += cards.get("Gardens", 0) * (sum(cards.values()) // 10)
     return points + cards.get("Duke", 0) * cards.get("Duchy", 0)
@@ -2403,6 +2581,7 @@ def find_score_problems(cur, game_id: str, scores: dict[str, int], saved: dict[s
         WHERE game_id = %s AND action_type = 'VP_TOKEN' GROUP BY player_id;
     """, (game_id,))
     tokens = {row[0]: int(row[1]) for row in cur.fetchall()}
+    mats = count_tavern_mats(cur, game_id) if any(name == "Distant Lands" for name, _ in cards.values()) else {}
     problems = []
     for player_id, deck in sorted(decks.items()):
         named = {cards[card_id][0]: quantity for card_id, quantity in deck.items()}
@@ -2411,12 +2590,15 @@ def find_score_problems(cur, game_id: str, scores: dict[str, int], saved: dict[s
         if unknown:
             problems.append((player_id, None, f"not checked, because the value of {', '.join(unknown)} is not known"))
             continue
-        expected = score_deck(named) + tokens.get(player_id, 0)
+        distant = DISTANT_LANDS_VP * min(named.get("Distant Lands", 0), mats.get(player_id, {}).get("Distant Lands", 0))
+        expected = score_deck(named) + distant + tokens.get(player_id, 0)
         if expected != scores[player_id]:
             source = "saved final deck" if player_id in saved else "deck calculated from the log"
             problems.append((player_id, expected,
                              f"reported {scores[player_id]} VP, but the {source} gives {score_deck(named)}"
-                             f" and recorded victory tokens add {tokens.get(player_id, 0)}, for {expected}"))
+                             + (f", Distant Lands recorded on the Tavern mat {'adds' if distant else 'add'} {distant}"
+                                if named.get("Distant Lands") else "")
+                             + f" and recorded victory tokens add {tokens.get(player_id, 0)}, for {expected}"))
     return problems
 
 def check_scores(cur, game_id: str, scores: dict[str, int], saved: dict[str, dict[str, int]],
@@ -2564,9 +2746,9 @@ def finish_game(game_id: str, winner_identifier: str | None,
 # ==========================================
 
 # These can play a card that the player does not own, or that stays where it is.
-BORROWING_CARDS = ("Band of Misfits", "Captain", "Necromancer", "Overlord", "Riverboat", "Way of the Mouse")
+BORROWING_CARDS = ("Band of Misfits", "Captain", "Inheritance", "Necromancer", "Overlord", "Riverboat", "Way of the Mouse")
 # Cards from other expansions that play a card again, besides REPEAT_CARDS.
-REPLAYING_CARDS = (*REPEAT_CARDS, "Citadel", "Crown", "Disciple", "Ghost", "Mastermind", "Procession", "Royal Carriage",
+REPLAYING_CARDS = (*REPEAT_CARDS, "Citadel", "Crown", "Ghost", "Mastermind", "Procession",
                    "Scepter", "Specialist")
 # These trash straight from the Supply, so the player may never have owned the card.
 SUPPLY_TRASHING_CARDS = ("Lurker", "Salt the Earth")
@@ -2574,11 +2756,11 @@ SUPPLY_TRASHING_CARDS = ("Lurker", "Salt the Earth")
 OTHER_STARTING_CARDS = ("Cursed Gold", "Goat", "Haunted Mirror", "Hovel", "Lucky Coin", "Magic Lamp", "Necropolis",
                         "Overgrown Estate", "Pasture", "Pouch")
 # These are always discarded on their owner's next turn, so they stay longer only if played again.
-ONE_TURN_DURATIONS = ("Astrolabe", "Blockade", "Caravan", "Contract", "Corsair", "Fishing Village", "Frigate", "Grotto",
-                      "Haven", "Highwayman", "Lighthouse", "Merchant Ship", "Monkey", "Pirate", "Rope", "Sailor",
-                      "Sea Witch", "Stowaway", "Tactician", "Tide Pools", "Wharf")
+ONE_TURN_DURATIONS = ("Amulet", "Astrolabe", "Blockade", "Bridge Troll", "Caravan", "Caravan Guard", "Contract", "Corsair",
+                      "Dungeon", "Fishing Village", "Frigate", "Gear", "Grotto", "Haunted Woods", "Haven", "Highwayman", "Lighthouse", "Merchant Ship", "Monkey", "Pirate", "Rope", "Sailor",
+                      "Sea Witch", "Stowaway", "Swamp Hag", "Tactician", "Tide Pools", "Wharf")
 # These stay in play only together with a Duration they played.
-STAYS_WITH_ANOTHER_CARD = ("Throne Room", "King's Court", "King's Cache", "Tiara")
+STAYS_WITH_ANOTHER_CARD = ("Disciple", "Royal Carriage", "Throne Room", "King's Court", "King's Cache", "Tiara")
 TOKEN_CARDS = ("Bishop", "Goons", "Investment", "Monument", "Collection")
 BASIC_CARDS = ("Copper", "Silver", "Gold", "Platinum", "Estate", "Duchy", "Province", "Colony", "Curse")
 LIKELY, WORTH_CHECKING, UNCLEAR = "Likely mistake", "Worth checking", "The log cannot tell"
@@ -2588,6 +2770,8 @@ def pile_size(event: dict, players: int) -> int | None:
     name = event['card']
     if event['kind'] == "Loot":
         return 2
+    if event['kind'] == "Traveller":
+        return 5
     if players not in SUN_TOKENS or event['kind'] in LANDSCAPES:
         return None
     victory, sets = 8 if players == 2 else 12, 2 if players > 4 else 1  # large games add a second set of Treasures
@@ -2677,8 +2861,10 @@ class GameCheck:
         key, deck, zone = (player_id, card), self.owned[event['player_id']], event['from_zone']
         self.available.setdefault(key, self.starting[event['turn']][player_id].get(card, 0))
         have = deck.get(card, 0)
-        if action in ("PLAY", "BUY", "GAIN", "STAY_IN_PLAY"):
+        if action in ("PLAY", "BUY", "GAIN", "EXCHANGE", "STAY_IN_PLAY"):
             self.had[player_id].add(card)
+        if event['cause'] == "Inheritance" and action == "TOKEN":
+            self.had[player_id].add("Inheritance")
         if action == "PLAY":
             self.check_play(event, rest)
         elif action in ("TRASH", "DISCARD", "PASS") and zone not in ("SUPPLY", "NON_SUPPLY", "TRASH"):
@@ -2777,10 +2963,10 @@ class GameCheck:
             if action == "TRASH":
                 trashed[card] = trashed.get(card, 0) + quantity
             loot = event['kind'] == "Loot"
-            from_pile = (action == "BUY" or (action == "TRASH" and zone == "SUPPLY")
+            from_pile = (action in ("BUY", "EXCHANGE") or (action == "TRASH" and zone == "SUPPLY")
                          or (action == "GAIN" and event['cause'] != "Inherited"
                              and zone in ((None, "NON_SUPPLY") if loot else (None, "SUPPLY"))))
-            if not from_pile or not (loot or action == "BUY" or card in piles or card in BASIC_CARDS):
+            if not from_pile or not (loot or action in ("BUY", "EXCHANGE") or card in piles or card in BASIC_CARDS):
                 continue
             taken[card] = taken.get(card, 0) + quantity
             if action == "GAIN" and zone is None:
@@ -2828,6 +3014,16 @@ class GameCheck:
                 self.report(LIKELY if certain else WORTH_CHECKING,
                             f"{card} is not in the recorded Kingdom. Either the card or the Kingdom is wrong.", event)
 
+    def check_mats(self, mats: dict[str, dict[str, int]]) -> None:
+        """mats comes from count_tavern_mats."""
+        for player_id, cards in mats.items():
+            for card, count in cards.items():
+                if count < 0:
+                    call = [e for e in self.events if (e['player_id'], e['card'], e['action_type']) == (player_id, card, "CALL")]
+                    self.report(WORTH_CHECKING, f"{-count} more {card} called than recorded on their Tavern mat. The SET_ASIDE "
+                                                "after an earlier PLAY may be missing.", call[-1] if call else None,
+                                player_id=player_id, when="Tavern mat")
+
     # ---- Turns ----
 
     def find_missing_turns(self, cur, game_id: str) -> None:
@@ -2842,9 +3038,9 @@ class GameCheck:
             for player_id in find_empty_turns(cur, game_id, turn):
                 self.missing.setdefault(player_id, []).append(turn)
         for turn in sorted({event['turn_number'] for event in self.events if event['extra_turn'] == 0
-                            and (event['card'], event['action_type']) in (("Journey", "BUY"), ("Outpost", "PLAY"))}):
+                            and (event['card'], event['action_type']) in EXTRA_TURN_GIVERS}):
             for player_id in find_empty_extra_turns(cur, game_id, turn):
-                self.report(UNCLEAR, "nothing is recorded for the extra turn from Journey or Outpost. They may have had no "
+                self.report(UNCLEAR, "nothing is recorded for the extra turn from Journey, Mission or Outpost. They may have had no "
                                      "cards in hand.", player_id=player_id, when=f"Turn {turn}")
 
     def check_turns(self) -> None:
@@ -2907,8 +3103,10 @@ class GameCheck:
             if (stay['player_id'], stay['card']) not in reported:
                 reported.add((stay['player_id'], stay['card']))
                 self.report(group, text, stay)
+        heirs = {e['player_id'] for e in self.events if e['cause'] == "Inheritance"}  # their Estates can be Durations
         for event in self.events:
-            if event['action_type'] == "STAY_IN_PLAY" and event['card'] in BASIC_CARDS and event['turn'] not in journeys:
+            if (event['action_type'] == "STAY_IN_PLAY" and event['card'] in BASIC_CARDS and event['turn'] not in journeys
+                    and not (event['card'] == "Estate" and event['player_id'] in heirs)):
                 report(LIKELY, f"{event['card']} is always discarded in Clean-up, but this keeps it in play.", event)
         for turn in self.turns:
             number, player_id, extra = turn
@@ -3087,6 +3285,8 @@ def check_game(game_id: str) -> str:
         check.check_turns()
         check.check_in_play(cur, game_id, hands)
         check.check_kingdom()
+        if any(event['action_type'] == "CALL" for event in events):
+            check.check_mats(count_tavern_mats(cur, game_id))
         if game['winning_score'] is None:
             return f"{check.summary(game_id)}\n\nThe game has no final results yet, so scores and decks were not checked."
 
