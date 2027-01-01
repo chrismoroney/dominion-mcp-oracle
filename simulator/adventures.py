@@ -318,7 +318,8 @@ class Adv(Combo):
     s.starts[s.t,p,x]=dict(Counter(s.inplay(p))); miss=s.nobuy=x and s.nobuy
     s.reset(p); s.x=x; s.avoid=0; H=s.H[p]; s.turns[p]+=not x
     if H: s.calls.append(['log_starting_hand',dict(player_identifier=p,turn_number=s.t,hand=dict(Counter(H)),**s.ctx())])
-    if s.t==1 and not x and p in s.inh: s.ev(p,'GAIN',s.tt['Inherited'],'SUPPLY',None,'Inherited'); s.ev(p,'RETURN',s.inh[p],None,None,'Inherited')
+    if s.t==1 and not x and p==s.N[0]:
+      for q in s.inh: s.ev(q,'GAIN',s.tt['Inherited'],'SUPPLY',None,'Inherited'); s.ev(q,'RETURN',s.inh[q],None,None,'Inherited')
     s.start(p); s.phases(p)
     while s.bu>0 and not s.debt[p]:
       f=None if s.nobuy else s.finisher(p)
@@ -400,7 +401,7 @@ def deal(seed,n):
       q=4+r.randrange(2); a=take('adv',AK,q); b=take('rest',rest,10-q); k=a+b
       if not bad(k) and any(W[c]=='village' for c in k) and sum(W[c]=='attack' for c in k)<=4: break
       bag['adv'][:0]=a; bag['rest']+=b; r.shuffle(bag['adv']); r.shuffle(bag['rest'])
-    g=dict(kingdom=k,events=[],traits={},prophecy=None,col=r.random()<.5)
+    g=dict(kingdom=k,events=[],traits={},prophecy=None,col=True)
     L=take('ev',AEV,1)+(take('ev',AEV,1) if r.random()<.5 else take('land',PEV+TRAITS+SEV,1))
     if len(set(L))<2: L=L[:1]
     if 'Inheritance' in L: L=[x for x in L if x!='Inherited']
