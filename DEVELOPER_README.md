@@ -323,6 +323,24 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
 - **Mission** gives an extra turn, like Outpost. That no cards can be bought in it is not checked.
 - `get_mats_and_tokens(game_id)` shows each Tavern mat, the tokens on piles and which side the Journey token is on.
 
+## Simulated games
+
+`simulator/` plays whole 5-player games with computer-chosen strategies and records them through the tracker's own tools. Each
+Kingdom has four or five Adventures cards, the rest from the other six sets, and Platinum and Colony in about half the games.
+Every game is marked as a test game, so statistics leave it out.
+
+```bash
+venv/bin/python simulator/run_batch.py 1
+```
+
+- There are 10 batches of 20 games. Batches can run at the same time, in any order.
+- Running a batch again records only its missing games. Nothing is deleted: a game that was cut off stays, unfinished, and is named.
+- Each game is compared with what really happened in it (final decks, Tavern mats, tokens, cards left in play) and put through
+  `check_game`. The command ends with an error if any game failed.
+- It reads `DATABASE_URL` from this checkout's `.env`, or from the main checkout's when run in a git worktree. `--env FILE` names
+  another one. The shell's `DATABASE_URL` is never used. `--dry-run` plays the games without recording them.
+- Players are `P001` to `P005`, which must exist.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
