@@ -30,7 +30,7 @@ class SimulatorTests(unittest.TestCase):
             self.assertIn(sum(card in adventures.AK for card in game['kingdom']), (4, 5))
             sets.update({adventures.CARDS[card]['set'] for card in game['kingdom']})
         self.assertEqual(len(sets), 7)
-        self.assertTrue(50 < sum(game['col'] for game in KINGDOMS) < 150)
+        self.assertTrue(all(game['col'] for game in KINGDOMS))
         used = {card for game in KINGDOMS for card in game['kingdom'] + game['events']}
         self.assertEqual(set(adventures.AK + adventures.AEV) - used, set())
 
@@ -38,9 +38,22 @@ class SimulatorTests(unittest.TestCase):
         for number in range(1, 6):
             game = play(number)
             self.assertIs(game['start']['test_game'], True)
+            self.assertIs(game['start']['uses_platinum_colony'], True)
             self.assertIn('SIMULATED', game['start']['notes'])
             self.assertEqual(sorted(game['start']['player_names']), ['P001', 'P002', 'P003', 'P004', 'P005'])
             self.assertEqual(set(game['finish']['final_scores']), set(game['start']['player_names']))
+
+    def test_everyone_gets_the_inherited_card_before_the_first_turn(self):
+        number = next(number for number, game in enumerate(KINGDOMS, 1) if 'Inherited' in game['traits'])
+        events = [event for name, call in play(number)['calls'] if name == 'log_ordered_events' for event in call['events']]
+        given = [event for event in events[:10] if event.get('cause') == 'Inherited']
+        self.assertEqual(len(given), 10)
+
+    def test_a_game_that_cannot_end_gets_another_kingdom(self):
+        finished = {'t': 20}
+        with patch.object(adventures, 'play', side_effect=[None, finished]) as played:
+            self.assertIs(run_batch.play(82, KINGDOMS[81]), finished)
+        self.assertNotEqual(played.call_args.args[0][1], KINGDOMS[81])
 
     def test_the_shells_database_is_never_used(self):
         with patch.dict('os.environ', {'DATABASE_URL': 'postgresql://elsewhere/wrong'}):

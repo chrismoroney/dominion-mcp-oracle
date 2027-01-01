@@ -326,7 +326,7 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
 ## Simulated games
 
 `simulator/` plays whole 5-player games with computer-chosen strategies and records them through the tracker's own tools. Each
-Kingdom has four or five Adventures cards, the rest from the other six sets, and Platinum and Colony in about half the games.
+Kingdom has four or five Adventures cards, the rest from the other six sets, and every game uses Platinum and Colony.
 Every game is marked as a test game, so statistics leave it out.
 
 ```bash

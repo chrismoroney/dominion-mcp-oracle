@@ -3,7 +3,7 @@
     venv/bin/python simulator/run_batch.py 3            # batch 3 of 10: games 41 to 60
     venv/bin/python simulator/run_batch.py 3 --dry-run  # play them, record nothing
 
-Every game is marked as a test game. Batches can run at the same time. Running a batch again
+Every game has all five players and uses Platinum and Colony, and is marked as a test game. Batches can run at the same time. Running a batch again
 records only the games that are missing, and nothing is ever deleted.
 """
 import argparse
@@ -24,7 +24,8 @@ from dotenv import dotenv_values
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).parent))
 
-SERIES_SEED = 20270101
+# Change this to play a new set of games. Ones recorded under another number are left alone.
+SERIES_SEED = 20270102
 BATCHES = 10
 PAUSES = (1, 3, 8, 20)
 oracle = None
@@ -208,6 +209,18 @@ def record(number: int, game: dict) -> str:
     return game_id
 
 
+def play(number: int, kingdom: dict) -> dict:
+    """Plays one game. A Kingdom where nobody can ever end the game is swapped for another, always the same one."""
+    import adventures
+    for spare in range(6):
+        if spare:
+            kingdom = adventures.deal(SERIES_SEED + 10_000 * spare + number, 1)[0]
+        game = adventures.play((number - 1, kingdom, SERIES_SEED + number - 1))
+        if game:
+            return game
+    raise Problem('The simulated game never ended.')
+
+
 def run_game(job: tuple) -> tuple[int, bool, str]:
     number, kingdom, url = job
     try:
@@ -215,10 +228,7 @@ def run_game(job: tuple) -> tuple[int, bool, str]:
             if oracle is None:
                 load_oracle(url)
             done, unfinished = find_recorded(number)
-        import adventures
-        game = adventures.play((number - 1, kingdom, SERIES_SEED + number - 1))
-        if not game:
-            raise Problem('The simulated game never ended.')
+        game = play(number, kingdom)
         details = f"{game['t']} turns, {game['why']}"
         if not url:
             return number, True, f'played, not recorded: {details}'
