@@ -221,7 +221,7 @@ When they return to the hand, record `DRAW` from `SET_ASIDE`.
 others in `OWN_EFFECT_CARDS`) to that player on any turn.
 No migration is required.
 
-### Whose Corsair, Blockade or Frigate it was
+### Whose Corsair, Blockade, Frigate, Haunted Woods or Swamp Hag it was
 
 These need `migrations/006_attack_owner.sql`, applied after 005 and before restarting Claude
 Desktop with the updated server (the previous server also works with it applied):
@@ -297,6 +297,32 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
   favorites and win rates marked "(Event)".
 - **Debt** is not recorded, like coins.
 
+## Adventures
+
+These need `migrations/010_adventures.sql`, which also adds the 58 cards to the catalog. Apply it after 009 and before
+restarting Claude Desktop with the updated server (the previous server also works with it applied):
+
+```bash
+DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['DATABASE_URL'])")" && psql "$DB_URL" -v ON_ERROR_STOP=1 -f migrations/010_adventures.sql
+```
+
+- **Reserve cards** (`RESERVE_CARDS`): PLAY, then `SET_ASIDE` from `IN_PLAY` with the card itself as the cause, which puts it
+  on the Tavern mat. `CALL` takes it off. Coppers from Miser are `SET_ASIDE` because of Miser. The mat is worked out from
+  these events (`count_tavern_mats`). Calling more than were put there gives a note, but is saved.
+- **Distant Lands** is worth 4 only on the Tavern mat, so `finish_game` counts the ones recorded there.
+- **Page and Peasant:** an exchange is RETURN of the old card and `EXCHANGE` of the new one in the same call. It changes
+  decks but is not a gain, so it is not in buy or strategy reports. An `EXCHANGE` without its RETURN is refused. The upgrades have
+  `rules_text` "Traveller" and are refused as Kingdom cards.
+- **Tokens:** a `TOKEN` event names the pile, with Teacher or the Event as the cause. Which token it was is stored in
+  `gameevents.token` and follows from the cause (`TOKEN_GIVERS`), except for Teacher. For the -1 Card and -$1 tokens the card
+  is what gave it, such as Relic. Using those up is not recorded.
+- **Inheritance:** PLAY Estate, then PLAY of the chosen card from `SET_ASIDE` because of Inheritance.
+- **Swamp Hag and Haunted Woods** hurt players on their own turns, like Corsair. Every Swamp Hag in play gives its own Curse, so
+  with several out the owners are worked out from the number of cards bought. A hand can only go back once, so several Haunted
+  Woods are shown as shared. A Champion in play protects its owner, like Lighthouse.
+- **Mission** gives an extra turn, like Outpost. That no cards can be bought in it is not checked.
+- `get_mats_and_tokens(game_id)` shows each Tavern mat, the tokens on piles and which side the Journey token is on.
+
 ## Lost connections
 
 Every tool gives up if the database does not respond within `DB_TIMEOUT_SECONDS` (30, in
@@ -336,7 +362,7 @@ DB_URL="$(venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_val
   `active_player="Dad"`. Omitted, it is the player's own turn. NULL in the database means
   the row predates the migration.
 - **Extra turns:** keep the same `turn_number` and set `extra_turn=1` (2 for a second one).
-  If Journey or Outpost gave an extra turn but nothing was recorded for it, the player probably had
+  If Journey, Mission or Outpost gave an extra turn but nothing was recorded for it, the player probably had
   no cards in hand. `get_turn_log` then says so. Everything they had in play is treated as gone, also if only a starting hand was recorded.
 - **Seat order:** `start_smart_game` saves the order of `player_names`; list who goes
   first first.
